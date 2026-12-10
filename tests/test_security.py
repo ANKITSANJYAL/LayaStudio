@@ -1,12 +1,12 @@
 """The studio's local API under hostile or broken clients: request bodies read exactly as
-declared. Nothing here needs MLX, PyTorch or a model."""
+declared, and query numbers that count. Nothing here needs MLX, PyTorch or a model."""
 
 import json
 import socket
 from urllib.parse import urlparse
 
 import pytest
-from test_server import studio  # noqa: F401 - pytest fixture
+from test_server import call, studio  # noqa: F401 - studio is a fixture
 
 from systemone_studio import server
 
@@ -100,3 +100,23 @@ def test_a_well_formed_body_still_works(studio):  # noqa: F811
     )
     # Read in full and parsed: the refusal is about the job kind, not about the body.
     assert status == 400 and "nonsense" in error and "Content-Length" not in error
+
+
+# ----------------------------------------------------------------------------- query numbers
+
+
+@pytest.mark.parametrize("value", ["-1", "-3", "abc", "1.5", "1" * 10])
+def test_a_job_cursor_that_is_not_a_count_is_refused(studio, value):  # noqa: F811
+    # A negative cursor sliced from the end and sent the job's last events again.
+    status, body = call(studio[0], f"/api/jobs/some-job?since={value}")
+    assert status == 400 and "since" in body["error"]
+
+
+def test_an_errors_limit_that_is_not_a_count_is_refused(studio):  # noqa: F811
+    status, body = call(studio[0], "/api/runs/some-run/errors?limit=-5")
+    assert status == 400 and "limit" in body["error"]
+
+
+def test_a_job_cursor_that_is_a_count_still_works(studio):  # noqa: F811
+    status, body = call(studio[0], "/api/jobs/some-job?since=0")
+    assert status != 400, body

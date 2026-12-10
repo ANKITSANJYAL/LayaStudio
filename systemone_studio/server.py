@@ -98,6 +98,58 @@ def strip_records(report):
 # ----------------------------------------------------------------------------- jobs
 
 
+class EventLog:
+    """One job's events.jsonl, parsed once and afterwards only as far as it has grown.
+
+    The page polls a running job every second and the overview lists recent jobs on every
+    refresh; re-reading and re-parsing whole logs made each poll cost as much as the job's
+    entire history. Only complete lines are taken: the job may be mid-write on the last one.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.identity = None  # (device, inode): a replaced file is read again from the start
+        self.offset = 0
+        self.events = []
+
+    def refresh(self):
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            self.identity, self.offset, self.events = None, 0, []
+            return self.events
+        identity = (stat.st_dev, stat.st_ino)
+        if identity != self.identity or stat.st_size < self.offset:
+            self.identity, self.offset, self.events = identity, 0, []
+        if stat.st_size == self.offset:
+            return self.events
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            data = f.read(stat.st_size - self.offset)
+        consumed = 0
+        for line in data.splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                break  # a line still being written
+            try:
+                self.events.append(json.loads(line))
+            except json.JSONDecodeError:
+                break  # likewise; read it again next time
+            consumed += len(line)
+        self.offset += consumed
+        return self.events
+
+
+def tail_line(path, size=2000):
+    """The last non-empty line in the final `size` bytes of a file, without reading the rest."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - size))
+            tail = f.read().decode("utf-8", "replace").strip()
+    except FileNotFoundError:
+        return ""
+    return tail.splitlines()[-1] if tail else ""
+
+
 class Jobs:
     """One GPU job at a time, each a child process writing events.jsonl."""
 
@@ -108,6 +160,20 @@ class Jobs:
         self.procs = {}
         self.lock = threading.Lock()
         self.before_start = before_start
+        self.logs = {}  # job id -> EventLog
+        self.logs_lock = threading.Lock()
+
+    def _events(self, job_id):
+        """All of a job's events so far (a shared list: copy before changing it)."""
+        path = self.root / engine.check_id(job_id) / "events.jsonl"
+        with self.logs_lock:
+            log = self.logs.get(job_id)
+            if log is None:
+                log = self.logs[job_id] = EventLog(path)
+            events = log.refresh()
+            if not events and log.identity is None:
+                self.logs.pop(job_id, None)  # no file (yet, or any more): keep no entry
+            return events
 
     def active(self):
         with self.lock:
@@ -126,24 +192,15 @@ class Jobs:
         return job_id
 
     def events(self, job_id, since=0):
-        path = self.root / engine.check_id(job_id) / "events.jsonl"
-        if not path.exists():
-            return [], 0
-        lines = path.read_text().splitlines()
-        events = []
-        for line in lines[since:]:
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                break  # a line still being written
-        return events, since + len(events)
+        new = self._events(job_id)[since:]
+        return new, since + len(new)
 
     def info(self, job_id):
         path = self.root / engine.check_id(job_id)
         job = engine.read_json(path / "job.json")
         if job is None:
             raise ApiError(HTTPStatus.NOT_FOUND, f"No job {job_id}")
-        events, _ = self.events(job_id)
+        events = self._events(job_id)
         last = next((e for e in reversed(events) if e["type"] in TERMINAL), None)
         proc = self.procs.get(job_id)
         if proc is not None and proc.poll() is None:
@@ -158,9 +215,7 @@ class Jobs:
         if last and last["type"] == "error":
             job["error"] = last.get("message")
         elif state in ("failed", "interrupted"):
-            log = path / "output.log"
-            tail = log.read_text()[-2000:] if log.exists() else ""
-            job["error"] = tail.strip().splitlines()[-1] if tail.strip() else "Process stopped"
+            job["error"] = tail_line(path / "output.log") or "Process stopped"
         progress = [e for e in events if e["type"] in ("phase", "step", "progress")]
         job["last"] = progress[-1] if progress else None
         return job
@@ -1001,6 +1056,17 @@ def label_text(qdef, target):
 # ----------------------------------------------------------------------------- http
 
 
+def count(query, name, default):
+    """A query parameter that counts something (a cursor, a limit): a whole number, 0 or more.
+    A negative cursor would slice from the end of a job's events and send its tail again."""
+    value = query.get(name)
+    if value is None:
+        return default
+    if not re.fullmatch(r"\d{1,9}", value):
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"{name} must be a whole number, 0 or more")
+    return int(value)
+
+
 class Handler(BaseHTTPRequestHandler):
     studio: Studio = None
     port = 8765
@@ -1119,7 +1185,7 @@ class Handler(BaseHTTPRequestHandler):
                 if len(route) == 2 and route[0] == "datasets":
                     return self._send(HTTPStatus.OK, studio.dataset(engine.check_id(route[1])))
                 if len(route) == 2 and route[0] == "jobs":
-                    since = int(query.get("since", 0))
+                    since = count(query, "since", 0)
                     events, nxt = studio.jobs.events(route[1], since)
                     return self._send(
                         HTTPStatus.OK,
@@ -1132,7 +1198,7 @@ class Handler(BaseHTTPRequestHandler):
                 if len(route) == 3 and route[0] == "runs" and route[2] == "errors":
                     return self._send(
                         HTTPStatus.OK,
-                        studio.errors(route[1], query.get("question"), int(query.get("limit", 60))),
+                        studio.errors(route[1], query.get("question"), count(query, "limit", 60)),
                     )
             elif method == "POST":
                 body = self._body()
