@@ -262,7 +262,8 @@ class Bootstrap:
     def run(self):
         try:
             self._machine()
-            self._runtime()
+            if not self._runtime():
+                return  # no training stack: the page says so, and the steps after it are skipped
             self._workspace()
             self._model()
             self._demos()
@@ -295,7 +296,7 @@ class Bootstrap:
             self.set("runtime", "failed", m.note or "The training stack is not installed.")
             for key in ("model", "examples"):
                 self.set(key, "skipped", "Runtime missing")
-            raise SystemExit
+            return False
         if m.backend == "mlx":
             detail = (
                 f"laya-mlx {m.laya_mlx} · MLX {m.mlx} · Python {m.python} · "
@@ -306,6 +307,7 @@ class Bootstrap:
         self.set(
             "runtime", "warning" if m.note else "done", detail + (f" · {m.note}" if m.note else "")
         )
+        return True
 
     def _workspace(self):
         self.set("workspace", "running")

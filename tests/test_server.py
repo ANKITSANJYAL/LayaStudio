@@ -26,10 +26,7 @@ def studio(tmp_path):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     # Run setup inline, without touching the network: no download, no example datasets.
     setup = Bootstrap(tmp_path / "ws", download=False, fetch_examples=False)
-    try:
-        setup.run()
-    except SystemExit:  # no training stack here (neither MLX nor PyTorch): setup stops, as it may
-        pass
+    setup.run()  # with no training stack here (neither MLX nor PyTorch), setup stops, as it may
     server.Handler.studio = server.Studio(tmp_path / "ws", setup)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -241,6 +238,21 @@ def test_other_kinds_train_through_the_api(studio, tmp_path, kind):
     tuned = library["finetuned"][0]
     assert tuned["kind"] == kind
     assert tuned["targets"] == (["noulxp"] if kind == "julia" else ["gguf", "mlx", "noulxp"])
+
+
+def test_setup_without_a_training_stack_stops_at_the_runtime_and_says_so(tmp_path, monkeypatch):
+    from systemone_studio import bootstrap
+
+    monkeypatch.setattr(
+        bootstrap, "detect_machine", lambda ws: bootstrap.Machine(ok=False, note="no stack")
+    )
+    setup = Bootstrap(tmp_path / "ws", download=False, fetch_examples=False)
+    setup.run()  # returns: no SystemExit from the setup thread
+    states = {s["key"]: (s["state"], s["detail"]) for s in setup.snapshot()["steps"]}
+    assert states["runtime"] == ("failed", "no stack")
+    assert states["model"] == ("skipped", "Runtime missing")
+    assert states["examples"] == ("skipped", "Runtime missing")
+    assert states["workspace"][0] == "pending"
 
 
 def test_a_started_job_leaves_no_log_file_open_in_the_studio(studio, monkeypatch):
