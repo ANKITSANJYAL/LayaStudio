@@ -1357,3 +1357,16 @@ def test_an_empty_output_group_is_listed_empty(tmp_path):
     (run_dir / "card").mkdir()
     (run_dir / "card" / "x.tmp").write_text("partial")
     assert cloud.manifest(run_dir) == old_manifest(run_dir) == {"exports": [], "card": []}
+
+
+@pytest.mark.parametrize("bad", ["abc\n", "abc\n\n", "\nabc", "ABC", "-abc", "a" * 82])
+def test_an_id_is_refused_unless_all_of_it_is_an_id(bad, tmp_path):
+    with pytest.raises(ValueError):
+        engine.check_id(bad)
+    with pytest.raises(cloud.Refused):
+        cloud.run_id_for({"run_id": bad}, "run", tmp_path)
+
+
+def test_an_id_that_is_all_id_passes(tmp_path):
+    assert engine.check_id("run-1") == "run-1"
+    assert cloud.run_id_for({"run_id": "run-1"}, "run", tmp_path) == "run-1"

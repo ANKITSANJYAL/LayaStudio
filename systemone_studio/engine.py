@@ -97,7 +97,7 @@ if environment.get("DEMO_MODELS") is not None:
     }
 
 CHECKPOINT_FILES = ("model.safetensors", "rl_agent_config.json", "encoder/*", "tokenizer/*")
-ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
+ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,80}")
 
 HYPERPARAMETERS = {
     "method": "lora",  # lora | head | full
@@ -190,7 +190,8 @@ def slugify(text, fallback="item"):
 
 
 def check_id(value):
-    if not isinstance(value, str) or not ID_PATTERN.match(value):
+    # The whole value: with `match` and `$`, "abc\n" passed, and named a folder.
+    if not isinstance(value, str) or not ID_PATTERN.fullmatch(value):
         raise ValueError(f"Invalid id: {value!r}")
     return value
 
