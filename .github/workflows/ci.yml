@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main, studio-s1]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Tests use tiny random models and never download one; keep the Hub quiet anyway.
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  HF_HUB_OFFLINE: "1"
+  # The PyTorch tests compare against MLX on the same numbers: pin them to the CPU so a
+  # runner's MPS (or its absence) never changes the result.
+  SYSTEMONE_STUDIO_DEVICE: cpu
+
+jobs:
+  lint:
+    name: Lint, build and the pods' command
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install (locked)
+        run: uv sync --locked --extra dev
+      - name: Ruff
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: Build the wheel and sdist
+        run: uv build
+      # The System One Studio trainer image runs `systemone-studio train` on GPU pods and its
+      # smoke test reads this usage line, under the command's new name and its old one.
+      - name: The train command, under both names
+        run: |
+          uv run systemone-studio train --help | grep -F "usage: systemone-studio train"
+          uv run layastudio train --help | grep -F "usage: systemone-studio train"
+          uv run python -m layastudio train --help | grep -F "usage: systemone-studio train"
+
+  test-macos:
+    # The full suite: MLX training, the server end to end, NoulXP gating and the
+    # MLX <-> PyTorch parity tests. MLX needs Apple silicon, which macos-latest runners are.
+    name: Tests (macOS arm64, Python ${{ matrix.python }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - name: Install (locked, with the PyTorch backend)
+        run: uv sync --locked --extra dev --extra torch
+      - name: Pytest
+        run: uv run pytest -q -rs
+
+  test-linux:
+    # Linux has no MLX: the tests that need it skip themselves (pytest.importorskip), and the
+    # rest prove the studio, its server and the headless `train` path work without it.
+    name: Tests without MLX (Linux, Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - name: Install (locked)
+        run: uv sync --locked --extra dev
+      - name: Pytest
+        run: uv run pytest -q -rs
