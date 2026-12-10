@@ -1004,6 +1004,10 @@ def label_text(qdef, target):
 class Handler(BaseHTTPRequestHandler):
     studio: Studio = None
     port = 8765
+    # Seconds a connection may wait on the client - for the request, or mid-body - before it is
+    # dropped, so a stalled or half-sent request cannot hold a thread forever. Not a limit on
+    # how long the studio takes to answer: training runs in jobs, and the page polls.
+    timeout = 120
     server_version = "SystemOneStudio/1"
 
     def log_message(self, fmt, *args):
@@ -1053,13 +1057,30 @@ class Handler(BaseHTTPRequestHandler):
         self._send(HTTPStatus.OK, path.read_bytes(), kind)
 
     def _body(self):
+        """The JSON body, read exactly as declared: no more, no less, and not forever."""
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
             raise ApiError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Send application/json")
-        length = int(self.headers.get("Content-Length") or 0)
+        if self.headers.get("Transfer-Encoding"):
+            # Without a length a chunked body would be read as empty, and the request
+            # would run with {} instead of what was sent.
+            raise ApiError(HTTPStatus.LENGTH_REQUIRED, "Send the body with a Content-Length")
+        declared = (self.headers.get("Content-Length") or "0").strip()
+        if not re.fullmatch(r"\d{1,12}", declared):
+            # A negative length would read until the client hangs up.
+            raise ApiError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+        length = int(declared)
         if length > MAX_BODY:
             raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Upload is larger than 512 MB")
         try:
-            return json.loads(self.rfile.read(length) or b"{}")
+            data = self.rfile.read(length)
+        except TimeoutError:
+            raise ApiError(
+                HTTPStatus.REQUEST_TIMEOUT, "The request body stopped arriving"
+            ) from None
+        if len(data) < length:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "The body is shorter than its Content-Length")
+        try:
+            return json.loads(data or b"{}")
         except json.JSONDecodeError:
             raise ApiError(HTTPStatus.BAD_REQUEST, "Invalid JSON body") from None
 
