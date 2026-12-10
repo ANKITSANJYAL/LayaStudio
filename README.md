@@ -63,7 +63,7 @@ Latency and price for hosted APIs are as reported by the community catalog at [m
 | 🔍 **Token-budget check** | Shows which rows get silently cut and which option labels get clipped *before* you spend an hour training |
 | 🚦 **Production view** | Coverage/accuracy table for confidence gating, confusion matrices, and the most confident remaining mistakes |
 | 📦 **Portable output** | LoRA merged back: a standard Laya checkpoint, plus verified ONNX and Core ML exports in float, int8 or int4 — int8 Core ML answers identically at 308 MB and 8.8 ms, 4.1× faster than the runtime that trained it |
-| 🔒 **Local by construction** | Binds to 127.0.0.1, no external scripts in the page, jobs run with `HF_HUB_OFFLINE=1` |
+| 🔒 **Local by construction** | Binds to 127.0.0.1, a new key at every start, no external scripts in the page, jobs run with `HF_HUB_OFFLINE=1` |
 | 🐍 **Proof, not vibes** | A built-in Snake task where the fine-tuned model plays *unassisted* — the base model dies on move one |
 | 🎛 **A studio, not a script** | A landing page, live training charts, a side-by-side playground and a Snake arena — all served from one local file |
 
@@ -114,6 +114,10 @@ systemone-studio      # `layastudio`, the old name, still works
 ```
 
 Useful flags: `--port 8800`, `--workspace ~/laya-work`, `--no-download` (never fetch a model), `--no-examples`, `--no-browser`.
+
+The terminal prints the studio's start link, `http://127.0.0.1:8765/?token=…`, and opens it.
+The token is this run's key: the studio answers only the browser that opened the link, and a
+new key is made at every start (open the new link after a restart).
 
 ### What the first start does
 
@@ -427,9 +431,10 @@ python -m systemone_studio.export run:<id> --target noulxp    # or Export → No
 ```
 
 `noulxp export laya` writes the package from the checkpoint, the `laya` package records the
-fine-tune's own answers (float32, CPU) to NoulXP's 52 requests and up to 100 rows of the run's
-test split, which are published with the package, and `noulxp check` has to reproduce every
-one on the CPU. The package is kept with the run as `runs/<id>/noulxp/` and published with it.
+fine-tune's own answers (float32, CPU) to NoulXP's 52 requests, and `noulxp check` has to
+reproduce every one on the CPU. None of your dataset goes into the package unless you ask:
+`--test-rows N` adds N rows of the run's test split to its conformance file, and **those rows
+are published with the package**, so keep it at the default of 0 for a private dataset. The package is kept with the run as `runs/<id>/noulxp/` and published with it.
 [docs/noulxp.md](docs/noulxp.md) has the details and where every other family stands.
 
 **Core ML**, for the Apple Neural Engine:
@@ -522,7 +527,9 @@ The Train button downloads nothing: there, a base model is one this machine alre
 ## Privacy and security
 
 - Binds to `127.0.0.1` only, rejects other host names (DNS rebinding) and cross-origin requests, and accepts JSON bodies only, so a web page cannot drive it.
-- The UI loads no external scripts, fonts or analytics — a strict Content-Security-Policy enforces it.
+- Every request needs this run's key, so other programs and other users on the same machine cannot drive it either. The start link sets it as a cookie (`HttpOnly`, `SameSite=Strict`, one per port) and drops it from the address bar; a script can send it as `Authorization: Bearer <key>`. A new random key is made at every start, unless `SYSTEMONE_STUDIO_TOKEN` chooses one. The jobs the studio starts never see it, and `systemone-studio train` never reads it.
+- Request bodies are read exactly as their `Content-Length` declares, and a client that stalls is dropped after two minutes.
+- The UI loads no external scripts, fonts or analytics, and runs only its own script (`/app.js`): a strict Content-Security-Policy enforces both.
 - Training and evaluation run with `HF_HUB_OFFLINE=1`. The only network actions are model downloads and the public example datasets.
 - Your datasets, runs and checkpoints live in `workspace/`, which git ignores.
 
@@ -546,6 +553,7 @@ sets both names ([`environment.py`](systemone_studio/environment.py)).
 | `SYSTEMONE_STUDIO_PARALLEL_VERIFY` | `LAYASTUDIO_PARALLEL_VERIFY` | `1`: it runs beside the converter whatever the device and memory (tests) |
 | `SYSTEMONE_STUDIO_PARALLEL_CONFORMANCE` | `LAYASTUDIO_PARALLEL_CONFORMANCE` | `0`: a NoulXP package's conformance recording waits for its export; `1`: it runs beside it whatever the threads and memory (tests) |
 | `SYSTEMONE_STUDIO_VERBOSE` | `LAYA_STUDIO_VERBOSE` | Any value: the server logs every request |
+| `SYSTEMONE_STUDIO_TOKEN` | `LAYASTUDIO_TOKEN` | The studio's key for this run, 16-128 characters from `A-Z a-z 0-9 _ -`, instead of a new random one (for scripts); the studio removes it from its environment once read |
 
 `SYSTEMONE_STUDIO_PARENT` (`LAYASTUDIO_PARENT`) is internal: the job a child process belongs to.
 
