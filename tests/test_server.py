@@ -20,9 +20,13 @@ needs_mlx = pytest.mark.skipif(not HAS_MLX, reason="the Laya fixture needs MLX")
 from systemone_studio import engine, server  # noqa: E402
 from systemone_studio.bootstrap import Bootstrap  # noqa: E402
 
+# The key every test studio runs with (main makes a random one per run); call() sends it.
+KEY = "test-key-0123456789abcdef"
+
 
 @pytest.fixture
-def studio(tmp_path):
+def studio(tmp_path, monkeypatch):
+    monkeypatch.setattr(server.Handler, "token", KEY)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     # Run setup inline, without touching the network: no download, no example datasets.
     setup = Bootstrap(tmp_path / "ws", download=False, fetch_examples=False)
@@ -35,9 +39,11 @@ def studio(tmp_path):
     srv.shutdown()
 
 
-def call(base, path, body=None, method=None, headers=None):
+def call(base, path, body=None, method=None, headers=None, key=KEY):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(base + path, data=data, method=method)
+    if key is not None:
+        request.add_header("Authorization", f"Bearer {key}")
     if body is not None:
         request.add_header("Content-Type", "application/json")
     for key, value in (headers or {}).items():
@@ -51,7 +57,8 @@ def call(base, path, body=None, method=None, headers=None):
 
 def test_page_and_state(studio):
     base, _ = studio
-    with urllib.request.urlopen(base + "/") as response:
+    page_request = urllib.request.Request(base + "/", headers={"Authorization": f"Bearer {KEY}"})
+    with urllib.request.urlopen(page_request) as response:
         page = response.read().decode()
         assert "System One Studio" in page
         assert "default-src 'self'" in response.headers["Content-Security-Policy"]
@@ -87,6 +94,7 @@ def test_rejects_cross_site_and_foreign_hosts(studio):
     assert status == 403
     request = urllib.request.Request(base + "/api/jobs", data=b"{}", method="POST")
     request.add_header("Content-Type", "text/plain")
+    request.add_header("Authorization", f"Bearer {KEY}")
     with pytest.raises(urllib.error.HTTPError) as error:
         urllib.request.urlopen(request)
     assert error.value.code == 415

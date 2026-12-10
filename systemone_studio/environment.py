@@ -28,6 +28,7 @@ KEYS = (
     "PARALLEL_CONFORMANCE",
     "PARENT",
     "VERBOSE",
+    "TOKEN",
 )
 
 

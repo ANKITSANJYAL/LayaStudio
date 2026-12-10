@@ -23,9 +23,11 @@ checkpoints stay in the workspace folder, which git ignores.
 """
 
 import argparse
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -35,9 +37,10 @@ import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import REPOSITORY, cloud, engine, environment, kinds, noulxp_package
 from .account import Account
@@ -47,6 +50,25 @@ from .examples import catalog
 PACKAGE = Path(__file__).resolve().parent
 
 MAX_BODY = 512 * 2**20
+TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,128}")
+
+
+def studio_token(environ=None):
+    """The key to this run of the studio: SYSTEMONE_STUDIO_TOKEN (or LAYASTUDIO_TOKEN) when
+    set, else a new random one.
+
+    Binding to 127.0.0.1 keeps other machines out, not other programs or other users on
+    this one; the key does that. It is new at every start, so a stale tab or a leaked link
+    stops working when the studio restarts."""
+    chosen = (environment.get("TOKEN", "", environ) or "").strip()
+    if not chosen:
+        return secrets.token_urlsafe(32)
+    if not TOKEN_PATTERN.fullmatch(chosen):
+        name = environment.source("TOKEN", environ)
+        raise SystemExit(f"{name} must be 16-128 characters from A-Z, a-z, 0-9, _ and -")
+    return chosen
+
+
 TERMINAL = {"done": "done", "error": "failed", "cancelled": "cancelled"}
 # What the Train button sends, and all a fine-tune started here takes (cloud.prepare_run).
 TRAIN_FIELDS = ("dataset", "base_model", "name", "hyperparameters", "baseline")
@@ -1067,9 +1089,36 @@ def count(query, name, default):
     return int(value)
 
 
+LOCKED_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System One Studio</title>
+<style>
+body { font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+       max-width: 36rem; margin: 14vh auto; padding: 0 1.5rem; color: #1f1d4d; }
+h1 { font-size: 1.4rem; }
+code { background: #eceefe; padding: .1em .35em; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>Open the studio from its start link</h1>
+<p>The studio answers only the browser it was opened in. Use the link printed in the terminal
+where it is running: it ends in <code>?token=&hellip;</code>. Starting the studio again
+(<code>systemone-studio</code> or <code>systemone run studio</code>) opens a new link for
+you.</p>
+</body>
+</html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     studio: Studio = None
     port = 8765
+    # This run's key (main sets it from studio_token()). Every request must carry it, as the
+    # cookie the start link sets or as "Authorization: Bearer <key>". None refuses everything.
+    token: str | None = None
     # Seconds a connection may wait on the client - for the request, or mid-body - before it is
     # dropped, so a stalled or half-sent request cannot hold a thread forever. Not a limit on
     # how long the studio takes to answer: training runs in jobs, and the page polls.
@@ -1080,8 +1129,42 @@ class Handler(BaseHTTPRequestHandler):
         if environment.get("VERBOSE"):
             super().log_message(fmt, *args)
 
+    def _cookie_name(self):
+        """Per port: browsers share cookies across ports, and two studios may run at once."""
+        return f"studio-key-{self.server.server_address[1]}"
+
+    def _presented_key(self):
+        auth = self.headers.get("Authorization") or ""
+        if auth[:7].lower() == "bearer ":
+            return auth[7:].strip()
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie") or "")
+        except CookieError:
+            return None
+        morsel = jar.get(self._cookie_name())
+        return morsel.value if morsel else None
+
+    def _key_matches(self, presented):
+        if not self.token or not presented:
+            return False
+        return hmac.compare_digest(presented.encode(), self.token.encode())
+
+    def _enter(self, query):
+        """The start link: swap the key in the URL for a cookie, then drop it from the URL."""
+        rest = {k: v for k, v in query.items() if k != "token"}
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("Location", "/" + (f"?{urlencode(rest)}" if rest else ""))
+        self.send_header(
+            "Set-Cookie", f"{self._cookie_name()}={self.token}; Path=/; HttpOnly; SameSite=Strict"
+        )
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _allowed(self):
-        """Refuse DNS-rebinding and cross-site requests: this API has no login."""
+        """Refuse DNS-rebinding and cross-site requests, before the key is even looked at."""
         host = (self.headers.get("Host") or "").split(":")[0]
         if host not in ("127.0.0.1", "localhost"):
             return False
@@ -1156,6 +1239,17 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         parts = [p for p in url.path.split("/") if p]
         query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+        if method == "GET" and not parts and "token" in query and self._key_matches(query["token"]):
+            return self._enter(query)
+        if not self._key_matches(self._presented_key()):
+            if method == "GET" and not parts:
+                return self._send(
+                    HTTPStatus.UNAUTHORIZED, LOCKED_PAGE.encode(), "text/html; charset=utf-8"
+                )
+            return self._send(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": "This studio needs its key: open the start link printed in its terminal"},
+            )
         studio = self.studio
         try:
             if method == "GET" and not parts:
@@ -1301,7 +1395,12 @@ def main(argv=None):
     engine.WORKSPACE = workspace
 
     port = find_port(args.port)
-    url = f"http://127.0.0.1:{port}"
+    token = studio_token()
+    # Read once, then gone: the jobs this studio starts never call its API, so they never
+    # see the key (a child inherits this process's environment).
+    for name in environment.names("TOKEN"):
+        os.environ.pop(name, None)
+    url = f"http://127.0.0.1:{port}/?token={token}"
     bootstrap = Bootstrap(
         workspace,
         model=args.model,
@@ -1310,9 +1409,11 @@ def main(argv=None):
     )
     Handler.studio = Studio(workspace, bootstrap)
     Handler.port = port
+    Handler.token = token
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(
         f"System One Studio  {url}\n"
+        "            (this link carries this run's key: the studio answers no one without it)\n"
         f"Workspace   {workspace}\n"
         "Setting up in the background (machine check, model, examples) - the page shows "
         "progress.\nPress Ctrl+C to stop."
@@ -1828,6 +1929,8 @@ async function api(path, opts = {}) {
   const init = {method: opts.method || "GET", headers: {}};
   if (opts.body !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
   const r = await fetch(path, init);
+  // The studio was restarted (a new key) or the cookie is gone: the page shows how to get back in.
+  if (r.status === 401) { location.reload(); throw new Error("This studio needs its key"); }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(data.error || r.statusText); e.status = r.status; throw e; }
   return data;

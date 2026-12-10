@@ -1,14 +1,17 @@
-"""The studio's local API under hostile or broken clients: request bodies read exactly as
-declared, and query numbers that count. Nothing here needs MLX, PyTorch or a model."""
+"""The studio's local API under hostile or broken clients: a key for every request, requests
+only from this machine's own pages, request bodies read exactly as declared, and query
+numbers that count. Nothing here needs MLX, PyTorch or a model."""
 
+import http.client
 import json
+import os
 import socket
 from urllib.parse import urlparse
 
 import pytest
-from test_server import call, studio  # noqa: F401 - studio is a fixture
+from test_server import KEY, call, studio  # noqa: F401 - studio is a fixture
 
-from systemone_studio import server
+from systemone_studio import engine, environment, server
 
 
 def port_of(studio):  # noqa: F811
@@ -16,8 +19,216 @@ def port_of(studio):  # noqa: F811
 
 
 def auth_lines():
-    """The headers every request carries besides Host (the key, once the studio has one)."""
-    return []
+    """The headers every request carries besides Host: the test studio's key."""
+    return [f"Authorization: Bearer {KEY}"]
+
+
+def raw(port, method, path, *, key=KEY, cookie=None, body=None, headers=None):
+    """One request: (status, headers, body bytes). key=None sends no key at all."""
+    sent = {}
+    if key is not None:
+        sent["Authorization"] = f"Bearer {key}"
+    if cookie is not None:
+        sent["Cookie"] = cookie
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        sent["Content-Type"] = "application/json"
+    sent.update(headers or {})
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        conn.request(method, path, body=data, headers=sent)
+        response = conn.getresponse()
+        return response.status, response.headers, response.read()
+    finally:
+        conn.close()
+
+
+# ----------------------------------------------------------------------------- the key
+
+WITHOUT_KEY = [
+    ("GET", "/api/state", None),
+    ("GET", "/api/jobs", None),
+    ("GET", "/api/account", None),
+    ("GET", "/docs/logo.svg", None),
+    ("POST", "/api/jobs", {"kind": "example", "name": "emotion"}),
+    ("POST", "/api/account/logout", {}),
+    ("POST", "/api/predict", {"models": [], "questions": {}, "state": "x"}),
+    ("DELETE", "/api/runs/some-run", {}),
+]
+
+
+@pytest.mark.parametrize(("method", "path", "body"), WITHOUT_KEY)
+def test_every_route_refuses_a_request_without_the_key(studio, method, path, body):  # noqa: F811
+    status, headers, data = raw(port_of(studio), method, path, key=None, body=body)
+    assert status == 401
+    assert headers["Content-Type"].startswith("application/json")
+    assert "start link" in json.loads(data)["error"]
+
+
+@pytest.mark.parametrize("wrong", ["nope", KEY[:-1], KEY + "x", KEY.upper(), " " + KEY + "x"])
+def test_a_wrong_key_is_refused(studio, wrong):  # noqa: F811
+    status, _, _ = raw(port_of(studio), "GET", "/api/state", key=wrong)
+    assert status == 401
+
+
+def test_the_page_itself_stays_locked_without_the_key(studio):  # noqa: F811
+    status, headers, data = raw(port_of(studio), "GET", "/", key=None)
+    page = data.decode()
+    assert status == 401
+    assert headers["Content-Type"].startswith("text/html")
+    assert "default-src 'self'" in headers["Content-Security-Policy"]
+    assert "start link" in page and "?token=" in page
+    assert "<script" not in page  # the locked page runs nothing and shows nothing of the app
+    assert "System One Studio" in page and server.PAGE[:200] not in page
+
+
+def test_the_start_link_trades_the_key_for_a_cookie(studio):  # noqa: F811
+    port = port_of(studio)
+    status, headers, _ = raw(port, "GET", f"/?token={KEY}", key=None)
+    assert status == 303
+    assert headers["Location"] == "/"  # the key does not stay in the address bar or history
+    cookie = headers["Set-Cookie"]
+    name = f"studio-key-{port}"
+    assert cookie.startswith(f"{name}={KEY};")
+    for attribute in ("HttpOnly", "SameSite=Strict", "Path=/"):
+        assert attribute in cookie
+    # The cookie alone now opens the page and the API, as it does in the browser.
+    status, _, data = raw(port, "GET", "/", key=None, cookie=f"{name}={KEY}")
+    assert status == 200 and "System One Studio" in data.decode()
+    status, _, data = raw(port, "GET", "/api/state", key=None, cookie=f"{name}={KEY}")
+    assert status == 200 and "datasets" in json.loads(data)
+
+
+def test_the_start_link_keeps_other_parameters(studio):  # noqa: F811
+    status, headers, _ = raw(port_of(studio), "GET", f"/?token={KEY}&static=1", key=None)
+    assert status == 303 and headers["Location"] == "/?static=1"
+
+
+def test_a_start_link_with_the_wrong_key_sets_nothing(studio):  # noqa: F811
+    status, headers, data = raw(port_of(studio), "GET", "/?token=not-the-key", key=None)
+    assert status == 401
+    assert headers["Set-Cookie"] is None
+    assert "start link" in data.decode()
+
+
+def test_cookies_are_per_port(studio):  # noqa: F811
+    port = port_of(studio)
+    other = f"studio-key-{port + 1}={KEY}"  # a second studio's cookie, on the same host
+    for cookie in (other, f"studio-key-{port}=wrong", "garbage;;=;"):
+        status, _, _ = raw(port, "GET", "/api/state", key=None, cookie=cookie)
+        assert status == 401, cookie
+
+
+def test_without_a_key_set_the_studio_refuses_everything(studio, monkeypatch):  # noqa: F811
+    port = port_of(studio)
+    monkeypatch.setattr(server.Handler, "token", None)
+    for presented in (None, "", KEY):
+        status, _, _ = raw(port, "GET", "/api/state", key=presented)
+        assert status == 401
+    status, headers, _ = raw(port, "GET", "/?token=", key=None)
+    assert status == 401 and headers["Set-Cookie"] is None
+
+
+def test_the_page_returns_to_the_locked_page_when_the_key_changes():
+    # The studio restarted: the tab's cookie is stale, so every API call answers 401.
+    assert "r.status === 401" in server.PAGE and "location.reload()" in server.PAGE
+
+
+# ----------------------------------------------------------------------------- the key itself
+
+
+@pytest.fixture
+def no_token(monkeypatch):
+    for name in environment.names("TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def test_each_start_gets_a_new_random_key(no_token):
+    keys = {server.studio_token() for _ in range(5)}
+    assert len(keys) == 5
+    assert all(server.TOKEN_PATTERN.fullmatch(k) and len(k) >= 40 for k in keys)
+
+
+@pytest.mark.parametrize("name", ["SYSTEMONE_STUDIO_TOKEN", "LAYASTUDIO_TOKEN"])
+def test_a_chosen_key_is_used_and_checked_under_either_name(no_token, name):
+    no_token.setenv(name, "a-key-chosen-for-scripts")
+    assert server.studio_token() == "a-key-chosen-for-scripts"
+    for bad in ("short", "has space in it here", "semi;colon-breaks-cookies", "x" * 129):
+        no_token.setenv(name, bad)
+        with pytest.raises(SystemExit, match=name):
+            server.studio_token()
+
+
+def test_the_new_name_wins_over_the_old_one(no_token):
+    no_token.setenv("LAYASTUDIO_TOKEN", "the-old-name-key-123")
+    no_token.setenv("SYSTEMONE_STUDIO_TOKEN", "the-new-name-key-456")
+    assert server.studio_token() == "the-new-name-key-456"
+
+
+def test_a_job_never_inherits_the_key(no_token, tmp_path):
+    # main() reads the key, then removes it, before any job can start.
+    no_token.setenv("SYSTEMONE_STUDIO_TOKEN", "a-key-chosen-for-scripts")
+    no_token.setenv("LAYASTUDIO_TOKEN", "a-key-chosen-for-scripts")
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def stop_before_serving(*args, **kwargs):
+        seen.update({name: os.environ.get(name) for name in environment.names("TOKEN")})
+        raise Stop
+
+    # main() sets process-wide state: give it a copy of the environment, and put back the
+    # workspace and the handler's settings afterwards.
+    no_token.setattr(os, "environ", dict(os.environ))
+    no_token.setattr(engine, "WORKSPACE", engine.WORKSPACE)
+    for name in ("studio", "port", "token"):
+        no_token.setattr(server.Handler, name, getattr(server.Handler, name))
+    no_token.setattr(server, "ThreadingHTTPServer", stop_before_serving)
+    no_token.setattr(server, "find_port", lambda port: port)
+    with pytest.raises(Stop):
+        server.main(["--workspace", str(tmp_path / "ws"), "--no-browser", "--no-download"])
+    assert seen == dict.fromkeys(environment.names("TOKEN"))
+    assert server.Handler.token == "a-key-chosen-for-scripts"
+
+
+def test_the_train_command_never_reads_the_key(no_token, monkeypatch):
+    # The pods' entry point is untouched: a key that would be refused does not matter there.
+    no_token.setenv("SYSTEMONE_STUDIO_TOKEN", "bad key")
+    called = []
+    monkeypatch.setattr(server, "studio_token", lambda *a: called.append(a))
+    with pytest.raises(SystemExit) as stopped:
+        server.main(["train", "--help"])
+    assert stopped.value.code == 0 and called == []
+
+
+# ----------------------------------------------------------------------------- where it comes from
+
+
+def test_a_foreign_host_is_refused_even_with_the_key(studio):  # noqa: F811
+    port = port_of(studio)
+    for host in ("evil.example", f"evil.example:{port}", "127.0.0.1.evil.example", "0.0.0.0"):
+        status, _, _ = raw(port, "GET", "/api/state", headers={"Host": host})
+        assert status == 403, host
+    status, _, _ = raw(port, "GET", "/api/state", headers={"Host": f"localhost:{port}"})
+    assert status == 200
+
+
+def test_a_cross_site_origin_is_refused_even_with_the_key(studio):  # noqa: F811
+    port = port_of(studio)
+    for origin in ("https://evil.example", "http://127.0.0.1.evil.example", "null"):
+        status, _, _ = raw(
+            port,
+            "POST",
+            "/api/jobs",
+            body={"kind": "example", "name": "x"},
+            headers={"Origin": origin},
+        )
+        assert status == 403, origin
+    status, _, _ = raw(port, "GET", "/api/state", headers={"Origin": f"http://127.0.0.1:{port}"})
+    assert status == 200
 
 
 # ----------------------------------------------------------------------------- request bodies
