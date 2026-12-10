@@ -241,3 +241,21 @@ def test_other_kinds_train_through_the_api(studio, tmp_path, kind):
     tuned = library["finetuned"][0]
     assert tuned["kind"] == kind
     assert tuned["targets"] == (["noulxp"] if kind == "julia" else ["gguf", "mlx", "noulxp"])
+
+
+def test_a_started_job_leaves_no_log_file_open_in_the_studio(studio, monkeypatch):
+    _, state = studio
+    seen = []
+
+    class Done:
+        def poll(self):
+            return 0
+
+    def start_job(path, kind, log):
+        seen.append(log)
+        assert not log.closed  # the child gets it open
+        return Done()
+
+    monkeypatch.setattr(engine, "start_job", start_job)
+    state.jobs.start("train", {}, "run-1", "a run")
+    assert len(seen) == 1 and seen[0].closed

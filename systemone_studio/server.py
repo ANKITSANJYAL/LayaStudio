@@ -120,8 +120,9 @@ class Jobs:
                 raise ApiError(HTTPStatus.CONFLICT, f"Job {running} is still running")
             path = engine.write_job(self.workspace, job_id, kind, spec, title)
             self.before_start()
-            log = open(path / "output.log", "w")
-            self.procs[job_id] = engine.start_job(path, kind, log)
+            # The child has its own copy of the file: the studio's would stay open, one per job.
+            with open(path / "output.log", "w") as log:
+                self.procs[job_id] = engine.start_job(path, kind, log)
         return job_id
 
     def events(self, job_id, since=0):
