@@ -5,6 +5,7 @@ numbers that count. Nothing here needs MLX, PyTorch or a model."""
 import http.client
 import json
 import os
+import re
 import socket
 from urllib.parse import urlparse
 
@@ -132,7 +133,8 @@ def test_without_a_key_set_the_studio_refuses_everything(studio, monkeypatch):  
 
 def test_the_page_returns_to_the_locked_page_when_the_key_changes():
     # The studio restarted: the tab's cookie is stale, so every API call answers 401.
-    assert "r.status === 401" in server.PAGE and "location.reload()" in server.PAGE
+    script = server.APP_JS.decode()
+    assert "r.status === 401" in script and "location.reload()" in script
 
 
 # ----------------------------------------------------------------------------- the key itself
@@ -331,3 +333,34 @@ def test_an_errors_limit_that_is_not_a_count_is_refused(studio):  # noqa: F811
 def test_a_job_cursor_that_is_a_count_still_works(studio):  # noqa: F811
     status, body = call(studio[0], "/api/jobs/some-job?since=0")
     assert status != 400, body
+
+
+# ----------------------------------------------------------------------------- the page's script
+
+
+def test_the_page_runs_no_inline_script_and_the_policy_forbids_it(studio):  # noqa: F811
+    status, headers, data = raw(port_of(studio), "GET", "/")
+    page = data.decode()
+    assert status == 200
+    assert re.findall(r"<script[^>]*>", page) == ['<script src="/app.js">']
+    assert not re.search(r"\son[a-z]+\s*=", page)  # no onclick= and the like
+    policy = dict(
+        part.strip().split(" ", 1) for part in headers["Content-Security-Policy"].split(";")
+    )
+    assert policy["script-src"] == "'self'"  # an injected <script> or onclick= does not run
+
+
+def test_the_script_is_served_with_its_type_behind_the_key(studio):  # noqa: F811
+    port = port_of(studio)
+    status, headers, data = raw(port, "GET", "/app.js")
+    assert status == 200 and headers["Content-Type"].startswith("text/javascript")
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert data == server.APP_JS and b"async function api(" in data
+    status, _, data = raw(port, "GET", "/app.js", key=None)
+    assert status == 401 and data != server.APP_JS
+
+
+def test_the_script_is_the_whole_of_what_was_inline():
+    # Nothing lost in the split: the script still reaches the end of the page's logic.
+    assert server.APP_JS.count(b"<script") == 0 and server.APP_JS.count(b"</script") == 0
+    assert "</html>" in server.PAGE and "__REPOSITORY__" not in server.PAGE

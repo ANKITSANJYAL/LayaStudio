@@ -1188,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
         if content_type.startswith("text/html"):
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; script-src 'unsafe-inline'; "
+                "default-src 'self'; script-src 'self'; "
                 "style-src 'unsafe-inline'; img-src 'self' data:; "
                 "connect-src 'self'; frame-ancestors 'none'",
             )
@@ -1254,6 +1254,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if method == "GET" and not parts:
                 return self._send(HTTPStatus.OK, PAGE.encode(), "text/html; charset=utf-8")
+            if method == "GET" and parts == ["app.js"]:
+                return self._send(HTTPStatus.OK, APP_JS, "text/javascript; charset=utf-8")
             if method == "GET" and len(parts) == 2 and parts[0] == "docs":
                 return self._send_doc(parts[1])
             if not parts or parts[0] != "api":
@@ -3196,6 +3198,14 @@ route();
 """
 # The links to the source repository, named once (REPOSITORY).
 PAGE = PAGE.replace("__REPOSITORY__", REPOSITORY)
+# The page's one script, served as /app.js (behind the key, like the page), so the policy can
+# say script-src 'self': a script injected into the page, inline or as onclick=, does not run.
+# Split here rather than kept as a file, so nothing on disk can be missing when the package is
+# imported (the pods' `systemone-studio train` imports this module).
+_HEAD, _SCRIPT = PAGE.split("<script>", 1)
+_APP, _TAIL = _SCRIPT.split("</script>", 1)
+APP_JS = _APP.encode()
+PAGE = _HEAD + '<script src="/app.js"></script>' + _TAIL
 
 if __name__ == "__main__":
     main()
