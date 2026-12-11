@@ -101,11 +101,30 @@ class Tokens:
         return self.backend.encode(value, add_special_tokens=False).ids
 
 
-def sequence(tok, state, kind, question, options, max_length=8192, head_length=512, strict=False):
+def state_tokens(tok, state):
+    """A state's token ids as sequence() reads it: JSON for structured states, the marker
+    token blanked out. Independent of the question and its option order, so training keeps
+    them on disk (engine.encoder_state_cache) rather than tokenizing every epoch."""
+    state = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+    return tok(state.replace(tok.mask_token, " "))
+
+
+def sequence(
+    tok,
+    state,
+    kind,
+    question,
+    options,
+    max_length=8192,
+    head_length=512,
+    strict=False,
+    state_ids=None,
+):
     """julia/data.py sequence(): (ids, markers, truncated). Raises ValueError where Julia does.
 
     strict refuses what does not fit (Julia's runtime and NoulXP packages); without it the
-    state is cut to the room left, as julia/data.py does for training."""
+    state is cut to the room left, as julia/data.py does for training. state_ids: the
+    state's state_tokens, when they are known already (cut to no less than max_length)."""
     if head_length + 4 >= max_length:
         raise ValueError("max_length must leave room beyond the question head")
     state = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
@@ -135,7 +154,7 @@ def sequence(tok, state, kind, question, options, max_length=8192, head_length=5
         markers.append(len(ids))
         ids.extend(option)
     ids.append(tok.sep_token_id)
-    state_ids = tok(clean(state))
+    state_ids = state_tokens(tok, state) if state_ids is None else state_ids
     room = max_length - len(ids) - 1
     if room < 1:
         raise ValueError("the question and options exceed the sequence budget")
@@ -192,15 +211,22 @@ def tokenizer(model_dir):
     return Tokens(Path(model_dir) / "tokenizer")
 
 
-def encode_items(tok, cfg, rows, questions, rng=None, shuffle=False, weights=None):
+def encode_items(
+    tok, cfg, rows, questions, rng=None, shuffle=False, weights=None, states=None, out=None
+):
     """(row, question) pairs in Julia's prompt, as engine.encode_items encodes Laya's: the
     same item fields, so the trainers' batching, losses and metrics are shared. Questions
     with more options than Julia answers, or a question too long for its budget, are
-    skipped and counted."""
+    skipped and counted. states and out as engine.encode_items takes them."""
     from .engine import argmax
 
-    items, skipped = [], 0
+    items, skipped = ([] if out is None else out), 0
+    if states is not None:
+        from .trainstore import MemoTokens
+
+        tok = MemoTokens(tok)
     for index, row in enumerate(rows):
+        state_ids = None if states is None else states[index]
         for qid, target in row["targets"].items():
             qdef = questions[qid]
             k = len(target)
@@ -220,6 +246,7 @@ def encode_items(tok, cfg, rows, questions, rng=None, shuffle=False, weights=Non
                     [texts[i] for i in order],
                     cfg["max_len"],
                     cfg["head_max_len"],
+                    state_ids=state_ids,
                 )
             except ValueError:
                 skipped += 1
@@ -517,15 +544,27 @@ class Agent:
 def analyze(dataset_id, model_dir, workspace):
     """The token-budget report for a Julia checkpoint: the rows its own runtime would refuse
     and why, option counts over 20, states cut by the 8,192-token window, thin classes."""
-    from .engine import load_dataset, percentile
+    from array import array
 
-    questions, rows, meta = load_dataset(dataset_id, workspace)
+    from .engine import open_dataset, percentile
+
+    questions, store, meta = open_dataset(dataset_id, workspace)
     cfg = config(model_dir)
     tok = tokenizer(model_dir)
-    state_tokens = [
-        len(tok(r["state"] if isinstance(r["state"], str) else json.dumps(r["state"])))
-        for r in rows
-    ]
+    # One pass over the rows from disk: each state's length, and what strict would refuse.
+    state_tokens = array("I")
+    labeled = dict.fromkeys(questions, 0)
+    refusals = {qid: {} for qid in questions}
+    with store:
+        for row in store:
+            state = row["state"]
+            state_tokens.append(len(tok(state if isinstance(state, str) else json.dumps(state))))
+            for qid in questions:
+                if qid in row["targets"]:
+                    labeled[qid] += 1
+                    why = refusal(tok, state, questions[qid], cfg)
+                    if why:
+                        refusals[qid][why] = refusals[qid].get(why, 0) + 1
     report = {
         "model_dir": str(model_dir),
         "kind": "julia",
@@ -540,16 +579,11 @@ def analyze(dataset_id, model_dir, workspace):
         "warnings": [],
     }
     for qid, qdef in questions.items():
-        labeled = [r for r in rows if qid in r["targets"]]
-        refused = {}
-        for row in labeled:
-            why = refusal(tok, row["state"], qdef, cfg)
-            if why:
-                refused[why] = refused.get(why, 0) + 1
+        refused = refusals[qid]
         opts = option_texts(qdef)
         report["questions"][qid] = {
             "options": len(opts),
-            "labeled_rows": len(labeled),
+            "labeled_rows": labeled[qid],
             "refused_by_strict": sum(refused.values()),
             "refusals": refused,
             "longest_option_tokens": max(len(tok(" " + o)) for o in opts),
@@ -563,7 +597,7 @@ def analyze(dataset_id, model_dir, workspace):
             top = max(refused, key=refused.get)
             report["warnings"].append(
                 f"{qid}: Julia's own runtime would refuse {sum(refused.values())} of "
-                f"{len(labeled)} rows ({top}). Training and the studio's evaluation cut instead."
+                f"{labeled[qid]} rows ({top}). Training and the studio's evaluation cut instead."
             )
         counts = meta.get("labels", {}).get(qid, {}).get("train", {})
         thin = [label for label, n in counts.items() if 0 < n < 8]

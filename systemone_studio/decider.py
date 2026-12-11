@@ -265,15 +265,44 @@ def _subsample(target, order, limit, rng):
     return keep
 
 
-def encode_items(prompter, rows, questions, rng=None, shuffle=False, weights=None, hp=None):
+def context_cache(prompter, model_dir, rows, meta, folder, hp):
+    """The rows' context token ids (Prompter.context, cut to max_state_tokens) from the
+    dataset's token cache (trainstore), made now if there is none: a row's context is the
+    same whatever order its options are in, so it is tokenized once, not every epoch."""
+    from .trainstore import ensure_cache, source_fingerprint, tokenizer_fingerprint
+
+    identity = {
+        "kind": "decider-context",
+        "dataset": meta.get("sha256"),
+        "rows_bytes": getattr(rows, "size", None),
+        "tokenizer": tokenizer_fingerprint(model_dir),
+        "source": source_fingerprint(Prompter.context, render_state),
+    }
+    cap = (hp or HYPERPARAMETERS).get("max_state_tokens") or None
+    return ensure_cache(folder, rows, identity, lambda row: prompter.context(row["state"]), cap)
+
+
+def encode_items(
+    prompter,
+    rows,
+    questions,
+    rng=None,
+    shuffle=False,
+    weights=None,
+    hp=None,
+    contexts=None,
+    out=None,
+):
     """Training and validation rows: one item per scoring row (an isolated score question
     gives one yes/no item per level), each with its token ids, option count, soft target,
-    weight and answer type. Choice options are shuffled (and sub-sampled) when asked."""
+    weight and answer type. Choice options are shuffled (and sub-sampled) when asked.
+    contexts: the rows' context ids (context_cache), by position, instead of tokenizing
+    each state again; out: where items go (a trainstore.ItemStore), else a list."""
     from .engine import argmax
 
     hp = hp or HYPERPARAMETERS
     limit = int(hp.get("max_train_options") or 0) if shuffle else 0
-    items, skipped = [], 0
+    items, skipped = ([] if out is None else out), 0
     rendered = {}
     for qid, qdef in questions.items():
         try:
@@ -281,7 +310,10 @@ def encode_items(prompter, rows, questions, rng=None, shuffle=False, weights=Non
         except ValueError:
             rendered[qid] = None
     for index, row in enumerate(rows):
-        context = prompter.context(row["state"], hp.get("max_state_tokens"))
+        if contexts is None:
+            context = prompter.context(row["state"], hp.get("max_state_tokens"))
+        else:
+            context = contexts[index]
         for qid, target in row["targets"].items():
             rq = rendered.get(qid)
             if rq is None:
@@ -327,7 +359,7 @@ def _renormalised(target):
     return [t / total for t in target] if total > 0 else target
 
 
-def training_probe(prompter, rows, questions, hp):
+def training_probe(prompter, rows, questions, hp, contexts=None, out=None):
     """The training rows encoded as an epoch encodes them: options shuffled, and at most
     max_train_options of them, when shuffle_options is on. Its batches are the updates an
     epoch takes, which the schedule and the progress count. Rows encoded with every option
@@ -339,22 +371,33 @@ def training_probe(prompter, rows, questions, hp):
     import random
 
     return encode_items(
-        prompter, rows, questions, random.Random(hp["seed"]), hp["shuffle_options"], None, hp
+        prompter,
+        rows,
+        questions,
+        random.Random(hp["seed"]),
+        hp["shuffle_options"],
+        None,
+        hp,
+        contexts=contexts,
+        out=out,
     )
 
 
 def token_batches(items, batch_size, batch_tokens, rng, shuffle=True):
     """Length-bucketed batches of at most batch_size rows and batch_tokens padded tokens."""
-    order = list(range(len(items)))
+    from .engine import item_lengths
+
+    lengths = item_lengths(items)
+    order = list(range(len(lengths)))
     if shuffle:
         rng.shuffle(order)
     window = max(1, batch_size) * 32
     batches = []
     for start in range(0, len(order), window):
-        part = sorted(order[start : start + window], key=lambda i: len(items[i]["ids"]))
+        part = sorted(order[start : start + window], key=lengths.__getitem__)
         batch, longest = [], 0
         for i in part:
-            n = len(items[i]["ids"])
+            n = lengths[i]
             wider = max(longest, n)
             if batch and (len(batch) >= batch_size or wider * (len(batch) + 1) > batch_tokens):
                 batches.append(batch)
@@ -654,13 +697,16 @@ def backbone_and_head(model):
 def analyze(dataset_id, model_dir, workspace):
     """The token report for a Decider checkpoint: state lengths against the training cap and
     the model's 32k context, rows per decision (isolated levels), wide option lists."""
-    from .engine import load_dataset, percentile
+    from array import array
 
-    questions, rows, meta = load_dataset(dataset_id, workspace)
+    from .engine import open_dataset, percentile
+
+    questions, store, meta = open_dataset(dataset_id, workspace)
     cfg = config(model_dir)
     tok = Tokens(model_dir)
     prompter = Prompter(tok, cfg)
-    states = [len(prompter.context(r["state"])) for r in rows]
+    with store:  # one pass from disk; only the lengths are kept, 4 bytes a row
+        states = array("I", (len(prompter.context(r["state"])) for r in store))
     cap = HYPERPARAMETERS["max_state_tokens"]
     report = {
         "model_dir": str(model_dir),
@@ -699,7 +745,7 @@ def analyze(dataset_id, model_dir, workspace):
     over = sum(n > cap for n in states)
     if over:
         report["warnings"].append(
-            f"{over} of {len(rows)} states are longer than the {cap:,} tokens training reads; "
+            f"{over} of {len(states)} states are longer than the {cap:,} tokens training reads; "
             "their ends are cut in training (raise max_state_tokens if memory allows)."
         )
     return report

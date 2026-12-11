@@ -21,6 +21,7 @@ import json
 import math
 import random
 import re
+from array import array
 
 from . import decider, julia
 
@@ -219,32 +220,297 @@ def decisions(rows, questions, kind=None):
     return counts
 
 
-# ----------------------------------------------------------------------------- rows
+# ----------------------------------------------------------------------------- reading files
+# Every format is read incrementally from a text stream opened with newline="" (endings kept, as
+# the bytes have them): a line, a CSV record or one element of a JSON array at a time, in reads
+# of READ_CHARS. What each reader yields is what the whole-text readers this replaced yielded
+# from the same file: the same records, numbered the same way (tests/test_ingest.py checks).
+
+READ_CHARS = 1 << 20  # what a reader takes from a stream at a time
+MAX_RECORD_CHARS = 64 * 2**20  # one line, CSV line or JSON element at most
+BOM = "﻿"
+
+
+class _TooLong:
+    """Stands for a line longer than MAX_RECORD_CHARS, which is skipped, never held."""
+
+
+TOO_LONG = _TooLong()
+
+
+def open_text(path, errors="strict"):
+    """A dataset file as a text stream for the readers: UTF-8, endings untranslated."""
+    return open(path, encoding="utf-8", errors=errors, newline="")
+
+
+def _lines(stream, limit=None):
+    """The physical lines of a stream (endings kept) as text.lstrip(BOM).strip() leaves them:
+    leading BOMs, leading whitespace and blank lines dropped, and trailing blank lines and the
+    last line's trailing whitespace too. Blank lines inside are kept (a quoted CSV cell or a
+    JSONL line number may need them); a line over the limit comes as TOO_LONG."""
+    limit = MAX_RECORD_CHARS if limit is None else limit
+    first, leading = True, True
+    last, blanks = None, []  # blanks: [line, repeats], held until a line with text follows
+    while True:
+        line = stream.readline(limit + 1)
+        if not line:
+            break
+        if len(line) > limit:
+            while line and not line.endswith(("\n", "\r")):
+                line = stream.readline(READ_CHARS)
+            line = TOO_LONG
+        else:
+            if first:
+                line, first = line.lstrip(BOM), False
+            if leading:
+                line = line.lstrip()
+                if not line:
+                    continue
+            if not line.strip():
+                if blanks and blanks[-1][0] == line:
+                    blanks[-1][1] += 1
+                else:
+                    blanks.append([line, 1])
+                continue
+        first = leading = False
+        if last is not None:
+            yield last
+        for blank, repeats in blanks:
+            for _ in range(repeats):
+                yield blank
+        last, blanks = line, []
+    if last is not None:
+        yield last if last is TOO_LONG else last.rstrip()
+
+
+def _jsonl(stream):
+    number = 0
+    for line in _lines(stream):
+        if line is TOO_LONG:
+            number += 1
+            yield number, ValueError(f"the line is longer than {MAX_RECORD_CHARS:,} characters")
+            continue
+        # str.splitlines also ends lines at \v, \f, \x1c-\x1e, \x85,   and  ,
+        # which a stream's lines do not: split again, as the whole text was.
+        for part in line.splitlines():
+            number += 1
+            if part.strip():
+                try:
+                    yield number, json.loads(part)
+                except json.JSONDecodeError as error:
+                    yield number, ValueError(f"invalid JSON: {error.msg}")
+
+
+def _csv(stream, delimiter):
+    def lines():
+        for line in _lines(stream):
+            if line is TOO_LONG:
+                raise ValueError(f"a line is longer than {MAX_RECORD_CHARS:,} characters")
+            yield line
+
+    reader = csv.DictReader(lines(), delimiter=delimiter)
+    for i, record in enumerate(reader, start=2):
+        yield i, {k.strip(): v for k, v in record.items() if k is not None}
+
+
+_JSON_SPACE = re.compile(r"[ \t\n\r]*")
+_DECODER = json.JSONDecoder()
+_NUMBER_TAIL = re.compile(r"[0-9.eE+\-]*\Z")
+
+
+class _JsonText:
+    """A JSON document read through a window that holds the value being decoded and little
+    else: values are decoded with json's own decoder, so they are exactly what json.loads
+    makes of them."""
+
+    def __init__(self, stream):
+        self.stream, self.buf, self.pos, self.base, self.eof = stream, "", 0, 0, False
+        # Where the stripped document starts, and the newlines dropped from the window since:
+        # errors name a line, column and character as json.loads of the stripped text did.
+        self.origin, self.newlines, self.last_newline = 0, 0, -1
+
+    def start(self):
+        self.origin = self.base + self.pos
+        self.newlines, self.last_newline = 0, self.origin - 1
+
+    def more(self, at_least=0):
+        if self.eof:
+            return False
+        chunk = self.stream.read(max(READ_CHARS, at_least))
+        if not chunk:
+            # The whole text was stripped: its end is the last character that is not space.
+            self.eof = True
+            self.buf = self.buf.rstrip()
+            self.pos = min(self.pos, len(self.buf))
+            return False
+        if self.pos:
+            begin = max(0, self.origin - self.base)
+            if begin < self.pos:
+                self.newlines += self.buf.count("\n", begin, self.pos)
+                found = self.buf.rfind("\n", begin, self.pos)
+                if found >= 0:
+                    self.last_newline = self.base + found
+            self.base += self.pos
+            self.buf, self.pos = self.buf[self.pos :], 0
+        self.buf += chunk
+        return True
+
+    def error(self, message, pos=None):
+        pos = self.pos if pos is None else pos
+        begin = max(0, self.origin - self.base)
+        line = self.newlines + self.buf.count("\n", begin, pos) + 1
+        found = self.buf.rfind("\n", begin, pos)
+        last = self.base + found if found >= 0 else self.last_newline
+        at = self.base + pos - self.origin
+        column = self.base + pos - last
+        return ValueError(f"{message}: line {line} column {column} (char {at})")
+
+    def peek(self):
+        """The next character after JSON whitespace, or "" at the end."""
+        while True:
+            end = _JSON_SPACE.match(self.buf, self.pos).end()
+            if end < len(self.buf):
+                self.pos = end
+                return self.buf[end]
+            # Space the window ends in stays in it until a read shows whether it is the
+            # document's end (which the whole-text reader stripped) - unless it is long.
+            if end - self.pos > READ_CHARS:
+                self.pos = end
+            if not self.more():
+                self.pos = min(end, len(self.buf))
+                return ""
+
+    def skip_space(self, bom=False):
+        """Any whitespace str.strip removes (the whole text was stripped), and BOMs first."""
+        while True:
+            while self.pos < len(self.buf) and (
+                self.buf[self.pos].isspace() or (bom and self.buf[self.pos] == BOM)
+            ):
+                bom = bom and self.buf[self.pos] == BOM
+                self.pos += 1
+            if self.pos < len(self.buf) or not self.more():
+                return
+
+    def expect(self, char):
+        if self.peek() != char:
+            raise self.error(f"Expecting {char!r} delimiter")
+        self.pos += 1
+
+    def value(self):
+        while True:
+            self.peek()
+            try:
+                value, end = _DECODER.raw_decode(self.buf, self.pos)
+                # A number the window ends in (or only number characters follow) may go on
+                # in the next read: "0." then "3". Every other value ends at its delimiter.
+                if self.eof or not _NUMBER_TAIL.match(self.buf, end):
+                    self.pos = end
+                    return value
+            except json.JSONDecodeError as error:
+                if self.eof:
+                    raise self.error(error.msg, error.pos) from None
+            held = len(self.buf) - self.pos
+            if held > MAX_RECORD_CHARS:
+                raise self.error(f"a JSON value is longer than {MAX_RECORD_CHARS:,} characters")
+            self.more(held)  # read as much again: a long value costs linear time, not quadratic
+
+    def elements(self):
+        self.expect("[")
+        if self.peek() == "]":
+            self.pos += 1
+            return
+        number = 0
+        while True:
+            number += 1
+            yield number, self.value()
+            char = self.peek()
+            self.pos += 1
+            if char == "]":
+                return
+            if char != ",":
+                raise self.error("Expecting ',' delimiter", self.pos - 1)
+
+
+def _json(stream):
+    """The rows of a JSON array or of {"rows": [...]}, one element at a time."""
+    text = _JsonText(stream)
+    text.skip_space(bom=True)
+    text.start()
+    top = char = text.peek()
+    if char == "[":
+        yield from text.elements()
+    elif char == "{":
+        text.pos += 1
+        found = False
+        if text.peek() == "}":
+            text.pos += 1
+        else:
+            while True:
+                if text.peek() != '"':
+                    raise text.error("Expecting property name enclosed in double quotes")
+                key = text.value()
+                text.expect(":")
+                if key == "rows" and found:
+                    raise ValueError('The JSON file has "rows" twice')
+                if key == "rows" and text.peek() == "[":
+                    found = True
+                    yield from text.elements()
+                else:
+                    text.value()  # another key's value (it must still be JSON)
+                char = text.peek()
+                text.pos += 1
+                if char == "}":
+                    break
+                if char != ",":
+                    raise text.error("Expecting ',' delimiter", text.pos - 1)
+    else:
+        raise text.error("Expecting value")
+    text.skip_space()
+    if text.pos < len(text.buf):
+        raise text.error("Extra data")
+    if top == "{" and not found:
+        raise ValueError('JSON files must contain a list of rows or {"rows": [...]}')
+
+
+def file_format(stream, filename):
+    """ "csv", "tsv", "json" or "jsonl": by the name for CSV and TSV, else by the first
+    character, as the studio always chose ([ is a JSON array; { is JSON in a .json file and
+    JSONL otherwise). The stream is left at its start."""
+    name = (filename or "").lower()
+    if name.endswith(".csv"):
+        return "csv"
+    if name.endswith(".tsv"):
+        return "tsv"
+    char, at_start = "", True
+    while True:
+        chunk = stream.read(READ_CHARS)
+        if not chunk:
+            break
+        if at_start:
+            chunk = chunk.lstrip(BOM)
+            at_start = not chunk
+        chunk = chunk.lstrip()
+        if chunk:
+            char = chunk[0]
+            break
+    stream.seek(0)
+    return "json" if char == "[" or (char == "{" and name.endswith(".json")) else "jsonl"
+
+
+def records(stream, filename):
+    """Yield (line, record) from a stream of JSONL, a JSON array, {"rows": [...]}, CSV or TSV.
+
+    A record that cannot be read comes as an exception in its place; a file that cannot be
+    read at all raises (ValueError, csv.Error)."""
+    kind = file_format(stream, filename)
+    if kind in ("csv", "tsv"):
+        return _csv(stream, "\t" if kind == "tsv" else ",")
+    return _json(stream) if kind == "json" else _jsonl(stream)
 
 
 def _records(text, filename):
-    """Yield (line, record) from JSONL, a JSON array, {"rows": [...]}, CSV or TSV."""
-    name = (filename or "").lower()
-    stripped = text.lstrip("﻿").strip()
-    if name.endswith((".csv", ".tsv")):
-        delimiter = "\t" if name.endswith(".tsv") else ","
-        reader = csv.DictReader(io.StringIO(stripped), delimiter=delimiter)
-        for i, record in enumerate(reader, start=2):
-            yield i, {k.strip(): v for k, v in record.items() if k is not None}
-        return
-    if stripped.startswith("[") or (stripped.startswith("{") and name.endswith(".json")):
-        data = json.loads(stripped)
-        rows = data.get("rows") if isinstance(data, dict) else data
-        if not isinstance(rows, list):
-            raise ValueError('JSON files must contain a list of rows or {"rows": [...]}')
-        yield from enumerate(rows, start=1)
-        return
-    for i, line in enumerate(stripped.splitlines(), start=1):
-        if line.strip():
-            try:
-                yield i, json.loads(line)
-            except json.JSONDecodeError as error:
-                yield i, ValueError(f"invalid JSON: {error.msg}")
+    """records() of a whole text (the studio's reader before files were streamed)."""
+    yield from records(io.StringIO(text, newline=""), filename)
 
 
 def _cell_state(value):
@@ -296,16 +562,15 @@ def normalize_record(record, questions):
 
 
 def parse_rows(text, filename, questions):
-    rows, errors = [], []
-    try:
-        for line, record in _records(text, filename):
-            try:
-                rows.append(normalize_record(record, questions))
-            except (ValueError, TypeError, json.JSONDecodeError) as error:
-                errors.append({"file": filename, "line": line, "error": str(error)})
-    except (ValueError, csv.Error, json.JSONDecodeError) as error:
-        errors.append({"file": filename, "line": 0, "error": str(error)})
-    return rows, errors
+    rows, errors = [], _Errors(keep=None)
+    rollback, fatal = _read_rows(
+        io.StringIO(text, newline=""), filename, questions, rows.append, errors
+    )
+    if fatal is not None:
+        if rollback:
+            rows, errors = [], _Errors(keep=None)
+        errors.add(filename, 0, fatal)
+    return rows, errors.first
 
 
 # ----------------------------------------------------------------------------- the split
@@ -336,6 +601,49 @@ def assign_splits(rows, questions, seed, has_test_file, val_frac=0.1, test_frac=
             train[-1]["split"] = needed
 
 
+FREE, TRAIN, VAL, TEST = 0, 1, 2, 3
+SPLIT_CODE = {"train": TRAIN, "val": VAL, "test": TEST}
+SPLIT_NAME = {TRAIN: "train", VAL: "val", TEST: "test"}
+
+
+def plan_splits(codes, keys, seed, has_test_file, val_frac=0.1, test_frac=0.1):
+    """assign_splits on a compact description of the rows, in place: codes holds each row's
+    split (FREE without one), keys the first question's label index (-1 without one).
+
+    The same split, row for row: the free rows' positions are shuffled by the same generator
+    (a shuffle depends only on the length), then stably ordered by the same keys (a bucket per
+    key, in the keys' text order) and placed by the same golden-ratio sequence. About 9 bytes
+    per row, where assign_splits held every row."""
+    typecode = "I" if len(codes) < 2**32 else "Q"
+    free = array(typecode, (i for i in range(len(codes)) if codes[i] == FREE))
+    has_test = has_test_file or TEST in codes
+    random.Random(seed).shuffle(free)
+    buckets = {}
+    for i in free:
+        bucket = buckets.get(keys[i])
+        if bucket is None:
+            bucket = buckets[keys[i]] = array(typecode)
+        bucket.append(i)
+    del free
+    golden = (math.sqrt(5) - 1) / 2
+    j = 0
+    for key in sorted(buckets, key=lambda k: "~" if k < 0 else str(k)):
+        for i in buckets.pop(key):
+            u = (j * golden) % 1.0
+            if not has_test and u < test_frac:
+                codes[i] = TEST
+            elif u < (0 if has_test else test_frac) + val_frac:
+                codes[i] = VAL
+            else:
+                codes[i] = TRAIN
+            j += 1
+    for needed in (VAL, TEST):
+        if needed not in codes:
+            if codes.count(TRAIN) < 3:
+                raise ValueError("Not enough rows to create train, validation and test splits")
+            codes[codes.rindex(TRAIN)] = needed
+
+
 def split_counts(rows):
     return {s: sum(r["split"] == s for r in rows) for s in ("train", "val", "test")}
 
@@ -352,6 +660,17 @@ def label_counts(rows, questions):
     return counts
 
 
+def decisions_from_labels(labels, questions, kind=None):
+    """decisions() from a report's label counts: every labeled decision is counted there once."""
+    skip = left_out(questions)[kind] if kind else {}
+    counts = {"train": 0, "val": 0, "test": 0}
+    for qid, per in labels.items():
+        if qid not in skip:
+            for split in counts:
+                counts[split] += sum(per[split].values())
+    return counts
+
+
 def digest(questions, rows):
     """The dataset's identity: its questions and its split rows, as canonical JSON."""
     return hashlib.sha256(
@@ -359,7 +678,230 @@ def digest(questions, rows):
     ).hexdigest()
 
 
+class _Digest:
+    """digest() of rows that arrive one at a time: the same bytes, hashed as they come."""
+
+    def __init__(self, questions):
+        self.hash = hashlib.sha256()
+        self.hash.update(
+            ("[" + json.dumps(questions, sort_keys=True, ensure_ascii=False) + ", [").encode()
+        )
+        self.rows = 0
+
+    def add(self, row):
+        text = json.dumps(row, sort_keys=True, ensure_ascii=False)
+        self.hash.update(((", " if self.rows else "") + text).encode())
+        self.rows += 1
+
+    def hexdigest(self):
+        self.hash.update(b"]]")
+        return self.hash.hexdigest()
+
+
 # ----------------------------------------------------------------------------- the check
+
+
+class _Errors:
+    """The rows that could not be read: the first `keep` of them, and how many."""
+
+    def __init__(self, keep=100):
+        self.keep, self.first, self.count = keep, [], 0
+
+    def add(self, filename, line, error):
+        self.count += 1
+        if self.keep is None or len(self.first) < self.keep:
+            self.first.append({"file": filename, "line": line, "error": error})
+
+    def mark(self):
+        return len(self.first), self.count
+
+    def rollback(self, mark):
+        del self.first[mark[0] :]
+        self.count = mark[1]
+
+
+class ListSpool:
+    """Rows between the two passes, in memory (validate: what it returns is a list anyway)."""
+
+    def __init__(self):
+        self.rows = []
+
+    def append(self, row):
+        self.rows.append(row)
+
+    def mark(self):
+        return len(self.rows)
+
+    def rollback(self, mark):
+        del self.rows[mark:]
+
+    def __iter__(self):
+        return iter(self.rows)
+
+
+class FileSpool:
+    """Rows between the two passes, on disk: one JSON line each, read back in order."""
+
+    def __init__(self, path):
+        self.path = path
+        self.file = open(path, "w+b")
+        self.count = 0
+
+    def append(self, row):
+        self.file.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.count += 1
+
+    def mark(self):
+        return self.file.tell(), self.count
+
+    def rollback(self, mark):
+        self.file.seek(mark[0])
+        self.file.truncate()
+        self.count = mark[1]
+
+    def __iter__(self):
+        self.file.flush()
+        with open(self.path, "rb") as f:
+            for line in f:
+                yield json.loads(line.decode("utf-8"))
+
+    def close(self):
+        self.file.close()
+
+
+def _read_rows(stream, filename, questions, emit, errors):
+    """Read one file: emit(row) each valid row, errors.add() each one that is not. A file
+    that cannot be read is one error at line 0; for JSON, read whole before it was streamed,
+    that also takes back its rows (the caller's rollback) - returns whether to."""
+    kind = None
+    try:
+        kind = file_format(stream, filename)
+        for line, record in records(stream, filename):
+            try:
+                row = normalize_record(record, questions)
+            except (ValueError, TypeError, json.JSONDecodeError) as error:
+                errors.add(filename, line, str(error))
+                continue
+            emit(row)
+    except (ValueError, csv.Error, json.JSONDecodeError) as error:
+        return kind == "json", str(error)
+    return False, None
+
+
+def check(
+    questions,
+    train,
+    train_name,
+    test=None,
+    test_name=None,
+    seed=13,
+    max_bytes=None,
+    max_rows=None,
+    size=0,
+    spool=None,
+    sink=None,
+    progress=None,
+):
+    """validate() on streams, holding no more than a few bytes per row: (questions, report).
+
+    train and test are seekable text streams (open_text, or io.StringIO(text, newline="")),
+    test None when there is no test file; size is their size in bytes, for max_bytes. Pass 1
+    reads, checks and normalizes the rows into the spool (ListSpool, or FileSpool on disk) and
+    notes each row's split and first label; the split is planned (plan_splits); pass 2 reads
+    the spool back, gives each row its split and id, hashes it and counts it, and hands it to
+    sink(row) in order. progress(rows, errors), when given, is called every 10,000 rows."""
+    questions = validate_questions(questions)
+    if max_bytes is not None and size > max_bytes:
+        raise ValueError(
+            f"The dataset is {size / 2**20:.1f} MB; the limit is {max_bytes / 2**20:g} MB"
+        )
+    spool = ListSpool() if spool is None else spool
+    first = next(iter(questions))
+    codes, keys, errors = bytearray(), array("i"), _Errors()
+    state = {"rows": 0}
+
+    def emit(row):
+        state["rows"] += 1
+        if max_rows is not None and state["rows"] + errors.count > max_rows:
+            return  # counted for the message, not kept
+        spool.append(row)
+        codes.append(SPLIT_CODE[row["split"]] if "split" in row else FREE)
+        keys.append(argmax(row["targets"][first]) if first in row["targets"] else -1)
+        if progress and state["rows"] % 10000 == 0:
+            progress(state["rows"], errors.count)
+
+    for stream, name, is_test in ((train, train_name, False), (test, test_name, True)):
+        if stream is None:
+            continue
+        mark = (spool.mark(), len(codes), errors.mark(), state["rows"])
+
+        def add(row, _is_test=is_test):
+            if _is_test:
+                row["split"] = "test"
+            emit(row)
+
+        rollback, fatal = _read_rows(stream, name, questions, add, errors)
+        if fatal is not None:
+            if rollback:
+                spool.rollback(mark[0])
+                del codes[mark[1] :]
+                del keys[mark[1] :]
+                errors.rollback(mark[2])
+                state["rows"] = mark[3]
+            errors.add(name, 0, fatal)
+    total = state["rows"]
+    if max_rows is not None and total + errors.count > max_rows:
+        raise ValueError(
+            f"The dataset has {total + errors.count:,} rows; the limit is {max_rows:,}"
+        )
+    if total < MIN_ROWS:
+        detail = ""
+        if errors.first:
+            detail = f" First error: line {errors.first[0]['line']}: {errors.first[0]['error']}"
+        raise ValueError(f"Need at least {MIN_ROWS} valid labeled rows, found {total}.{detail}")
+    plan_splits(codes, keys, seed, test is not None)
+    keys = None  # pass 2 needs only the splits
+
+    splits = ("train", "val", "test")
+    counts = dict.fromkeys(splits, 0)
+    per_split = dict.fromkeys(splits, 0)
+    labels = {qid: option_labels(qdef) for qid, qdef in questions.items()}
+    label_count = {
+        qid: {s: {label: 0 for label in names} for s in splits} for qid, names in labels.items()
+    }
+    hashed = _Digest(questions)
+    for i, row in enumerate(spool):
+        split = SPLIT_NAME[codes[i]]
+        row["split"] = split
+        row.setdefault("id", str(i))
+        hashed.add(row)
+        counts[split] += 1
+        per_split[split] += len(row["targets"])
+        for qid, target in row["targets"].items():
+            label_count[qid][split][labels[qid][argmax(target)]] += 1
+        if sink is not None:
+            sink(row)
+    if hashed.rows != total:
+        raise RuntimeError(f"Read back {hashed.rows} of the {total} rows checked")
+    problems = fits(questions)
+    report = {
+        "seed": seed,
+        "sha256": hashed.hexdigest(),
+        "size_bytes": size,
+        "rows": counts,
+        "decisions": per_split,
+        "labels": label_count,
+        "questions": {
+            qid: {"type": qdef["type"], "options": len(option_labels(qdef))}
+            for qid, qdef in questions.items()
+        },
+        "max_options": max(len(option_labels(qdef)) for qdef in questions.values()),
+        "fits": problems,
+        "kinds": [kind for kind, reasons in problems.items() if not reasons],
+        "errors": errors.first,
+        "error_count": errors.count,
+    }
+    return questions, report
 
 
 def validate(
@@ -376,47 +918,22 @@ def validate(
 
     Raises ValueError for what cannot train: bad questions, a file over max_bytes, more than
     max_rows rows, or fewer than MIN_ROWS valid labeled rows. Rows that cannot be read are
-    reported (the first 100, and how many) and left out, as the studio has always done."""
+    reported (the first 100, and how many) and left out, as the studio has always done.
+    check() on the texts: a dataset saved from files (engine.create_dataset_from_files) is
+    the same dataset, row for row, with the same digest."""
     questions = validate_questions(questions)
     size = sum(len(text.encode()) for text in (train_text, test_text) if text)
-    if max_bytes is not None and size > max_bytes:
-        raise ValueError(
-            f"The dataset is {size / 2**20:.1f} MB; the limit is {max_bytes / 2**20:g} MB"
-        )
-    rows, errors = parse_rows(train_text, train_name, questions)
-    if test_text:
-        test_rows, test_errors = parse_rows(test_text, test_name, questions)
-        for row in test_rows:
-            row["split"] = "test"
-        rows += test_rows
-        errors += test_errors
-    if max_rows is not None and len(rows) + len(errors) > max_rows:
-        raise ValueError(
-            f"The dataset has {len(rows) + len(errors):,} rows; the limit is {max_rows:,}"
-        )
-    if len(rows) < MIN_ROWS:
-        detail = f" First error: line {errors[0]['line']}: {errors[0]['error']}" if errors else ""
-        raise ValueError(f"Need at least {MIN_ROWS} valid labeled rows, found {len(rows)}.{detail}")
-    assign_splits(rows, questions, seed, bool(test_text))
-    for i, row in enumerate(rows):
-        row.setdefault("id", str(i))
-    counts = split_counts(rows)
-    problems = fits(questions)
-    report = {
-        "seed": seed,
-        "sha256": digest(questions, rows),
-        "size_bytes": size,
-        "rows": counts,
-        "decisions": decisions(rows, questions),
-        "labels": label_counts(rows, questions),
-        "questions": {
-            qid: {"type": qdef["type"], "options": len(option_labels(qdef))}
-            for qid, qdef in questions.items()
-        },
-        "max_options": max(len(option_labels(qdef)) for qdef in questions.values()),
-        "fits": problems,
-        "kinds": [kind for kind, reasons in problems.items() if not reasons],
-        "errors": errors[:100],
-        "error_count": len(errors),
-    }
+    rows = []
+    questions, report = check(
+        questions,
+        io.StringIO(train_text or "", newline=""),
+        train_name,
+        io.StringIO(test_text, newline="") if test_text else None,
+        test_name,
+        seed,
+        max_bytes,
+        max_rows,
+        size=size,
+        sink=rows.append,
+    )
     return questions, rows, report

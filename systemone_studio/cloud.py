@@ -114,6 +114,7 @@ anything ran; 143 when it was cancelled (SIGTERM or Ctrl+C).
 """
 
 import argparse
+import codecs
 import hashlib
 import json
 import math
@@ -125,9 +126,10 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
-from . import datasets, engine, environment, kinds
+from . import datasets, engine, environment, kinds, rowstore
 
 # The values a text hyperparameter takes (the trainers' own branches; Decider narrows method
 # and objective further in decider_engine.check_hyperparameters).
@@ -368,18 +370,27 @@ def hyperparameters(kind, given, bounds=None):
 
 def _read(path, base, max_bytes=None):
     """A file's bytes, exactly: the platform checks the bytes uploaded, and reading the file as
-    text would turn a quoted CSV cell's CRLF into LF, which makes it another dataset."""
+    text would turn a quoted CSV cell's CRLF into LF, which makes it another dataset. For small
+    files (the questions); dataset files are checked by _scan and read as streams."""
+    path = _path(path, base, max_bytes)
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise Refused(f"Cannot read {path.name}: {error}") from None
+
+
+def _path(path, base, max_bytes=None):
     path = Path(path)
     path = path if path.is_absolute() else Path(base) / path
     try:
         size = path.stat().st_size
-        if max_bytes is not None and size > max_bytes:
-            raise Refused(
-                f"{path.name} is {size / 2**20:.1f} MB; the limit is {max_bytes / 2**20:g} MB"
-            )
-        return path.read_bytes()
     except OSError as error:
         raise Refused(f"Cannot read {path.name}: {error}") from None
+    if max_bytes is not None and size > max_bytes:
+        raise Refused(
+            f"{path.name} is {size / 2**20:.1f} MB; the limit is {max_bytes / 2**20:g} MB"
+        )
+    return path
 
 
 def _text(data, name):
@@ -389,10 +400,42 @@ def _text(data, name):
         raise Refused(f"Cannot read {name}: {error}") from None
 
 
+def _scan(path, name):
+    """A dataset file's SHA-256, read in 1 MiB pieces, refusing bytes that are not UTF-8 with
+    the message decoding it whole gave (the position counted from the file's start)."""
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    digest, offset = hashlib.sha256(), 0
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                pending = len(decoder.getstate()[0])
+                try:
+                    decoder.decode(chunk, final=not chunk)
+                except UnicodeDecodeError as error:
+                    start = offset - pending + error.start
+                    end = offset - pending + error.end
+                    data = error.object
+                    if error.end - error.start == 1:
+                        where = f"byte 0x{data[error.start]:02x} in position {start}"
+                    else:
+                        where = f"bytes in position {start}-{end - 1}"
+                    raise Refused(
+                        f"Cannot read {name}: 'utf-8' codec can't decode {where}: {error.reason}"
+                    ) from None
+                if not chunk:
+                    return digest.hexdigest()
+                digest.update(chunk)
+                offset += len(chunk)
+    except OSError as error:
+        raise Refused(f"Cannot read {name}: {error}") from None
+
+
 def dataset_file(given, base, max_bytes=None, field="train"):
-    """(name, text) of one of a run's dataset files: a path, or {"path", "name", "sha256"}.
+    """(name, path) of one of a run's dataset files: a path, or {"path", "name", "sha256"}.
     name is the file's own name, whose extension chooses the reader, when it was saved under
-    another; sha256 is its bytes', and a file that differs is refused."""
+    another; sha256 is its bytes', and a file that differs is refused. The file is checked
+    (its SHA-256, and that it is UTF-8) a piece at a time; it is read later, the same way."""
     entry = given if isinstance(given, dict) else {"path": given}
     path, name, sha256 = entry.get("path"), entry.get("name"), entry.get("sha256")
     if not isinstance(path, str) or not path:
@@ -400,15 +443,13 @@ def dataset_file(given, base, max_bytes=None, field="train"):
     if name is not None and (not isinstance(name, str) or not name):
         raise Refused(f"The {field} file's name is text: the file's own name")
     name = name or Path(path).name
-    data = _read(path, base, max_bytes)
-    if sha256 is not None:
-        found = hashlib.sha256(data).hexdigest()
-        if found != sha256:
-            raise Refused(
-                f"The {field} file is not the one uploaded: its sha256 is {found}, "
-                f"expected {sha256}"
-            )
-    return name, _text(data, name)
+    path = _path(path, base, max_bytes)
+    found = _scan(path, name)
+    if sha256 is not None and found != sha256:
+        raise Refused(
+            f"The {field} file is not the one uploaded: its sha256 is {found}, expected {sha256}"
+        )
+    return name, path
 
 
 def _limit(limits, key):
@@ -419,16 +460,27 @@ def _limit(limits, key):
 
 
 def dataset(given, workspace, base=None, limits=None):
-    """(questions, rows, report, meta) of the run's dataset: one the workspace has (its id), or,
-    when the run comes from a file (base: that file's folder), files to read, check and split
-    now: {"questions", "train", "test", "name", "seed", "expected"}. report is None for a
-    saved dataset; meta is None until a checked one is saved (save_dataset)."""
+    """(questions, prepared, report, meta) of the run's dataset: one the workspace has (its
+    id), or, when the run comes from a file (base: that file's folder), files to read, check
+    and split now: {"questions", "train", "test", "name", "seed", "expected"}. report is None
+    for a saved dataset; for files, prepared (engine.PreparedDataset) holds the checked rows
+    on disk until prepare_run saves them (prepared.save) and meta is None until then.
+
+    Files are read as streams, a bounded piece at a time; the rows are the ones
+    datasets.validate makes of the same bytes, with the same digest."""
     if isinstance(given, str):
         try:
-            questions, rows, meta = engine.load_dataset(given, workspace)
+            path = engine.dataset_dir(given, workspace)
+            questions = engine.read_json(path / "questions.json")
+            meta = engine.read_json(path / "meta.json", {})
         except (FileNotFoundError, ValueError) as error:
             raise Refused(str(error)) from None
-        return questions, rows, None, meta
+        if questions is None:
+            raise Refused(f"Dataset {given} does not exist")
+        if "labels" not in meta:  # saved before meta counted them: count from the rows
+            with rowstore.RowStore(path) as rows:
+                meta["labels"] = datasets.label_counts(rows, questions)
+        return questions, None, None, meta
     if base is None or not isinstance(given, dict):
         raise Refused("Choose a dataset: the id of one in this workspace")
     limits = {} if limits is None else limits
@@ -445,37 +497,50 @@ def dataset(given, workspace, base=None, limits=None):
             raise Refused(f"The questions are not JSON: {error}") from None
     elif not isinstance(questions, dict):
         raise Refused("The questions are a file, or the questions themselves")
-    train_name, train_text = dataset_file(given["train"], base, max_bytes, "train")
-    test_name, test_text = (
+    train_name, train_path = dataset_file(given["train"], base, max_bytes, "train")
+    test_name, test_path = (
         dataset_file(given["test"], base, max_bytes, "test") if given.get("test") else (None, None)
     )
+    if test_path is not None and test_path.stat().st_size == 0:
+        test_name, test_path = None, None  # an empty test file is no test file, as before
     seed = given.get("seed", 13)
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise Refused("The split's seed is a whole number")
+    size = sum(p.stat().st_size for p in (train_path, test_path) if p is not None)
     try:
-        questions, rows, report = datasets.validate(
-            questions, train_text, train_name, test_text, test_name, seed, max_bytes, max_rows
-        )
+        with ExitStack() as stack:
+            train = (stack.enter_context(datasets.open_text(train_path)), train_name)
+            test = None
+            if test_path is not None:
+                test = (stack.enter_context(datasets.open_text(test_path)), test_name)
+            prepared = engine.prepare_dataset(
+                questions, train, test, seed, size, workspace, max_bytes, max_rows
+            )
     except (ValueError, TypeError) as error:
         raise Refused(str(error)) from None
-    expected = given.get("expected") or {}
-    if not isinstance(expected, dict):
-        raise Refused("expected is {rows, digest}: what the checked dataset was")
-    for key in expected:
-        if key not in ("rows", "digest"):
-            raise Refused(
-                f"expected has rows and digest (the checked dataset's sha256), not {key!r}; "
-                "a file's own sha256 goes with the file"
-            )
-    for key, found in (("rows", report["rows"]), ("digest", report["sha256"])):
-        if key in expected and expected[key] != found:
-            raise Refused(
-                f"The dataset does not match the one that was checked: {key} is "
-                f"{found}, expected {expected[key]}"
-            )
+    questions, report = prepared.questions, prepared.report
+    try:
+        expected = given.get("expected") or {}
+        if not isinstance(expected, dict):
+            raise Refused("expected is {rows, digest}: what the checked dataset was")
+        for key in expected:
+            if key not in ("rows", "digest"):
+                raise Refused(
+                    f"expected has rows and digest (the checked dataset's sha256), not {key!r}; "
+                    "a file's own sha256 goes with the file"
+                )
+        for key, found in (("rows", report["rows"]), ("digest", report["sha256"])):
+            if key in expected and expected[key] != found:
+                raise Refused(
+                    f"The dataset does not match the one that was checked: {key} is "
+                    f"{found}, expected {expected[key]}"
+                )
+    except Refused:
+        prepared.discard()
+        raise
     report["files"] = {"train": train_name, "test": test_name}
     report["name"] = str(given.get("name") or Path(train_name).stem)
-    return questions, rows, report, None
+    return questions, prepared, report, None
 
 
 def check_export(kind, item, model_ref):
@@ -520,17 +585,21 @@ def check_export(kind, item, model_ref):
     return spec
 
 
-def check_decisions(kind, questions, rows):
+def check_decisions(kind, questions, labels):
     """Refuse a dataset a kind's trainer has nothing to learn from: no training or validation
     decision on the questions it answers (it picks its best epoch and calibrates on the
-    validation split). Returns the warnings for the questions it leaves out."""
+    validation split). Returns the warnings for the questions it leaves out. labels: the
+    dataset's label counts (its report's), which count every decision; or its rows."""
     name = kinds.NAME[kind]
     left_out = datasets.left_out(questions)[kind]
     reasons = [f"{qid}: {why}" for qid, why in left_out.items()]
     if len(left_out) == len(questions):
         raise Refused(f"{name} cannot train on any of these questions: {reasons[0]}")
     answered = ", ".join(qid for qid in questions if qid not in left_out)
-    counts = datasets.decisions(rows, questions, kind)
+    if isinstance(labels, dict):
+        counts = datasets.decisions_from_labels(labels, questions, kind)
+    else:
+        counts = datasets.decisions(labels, questions, kind)
     for split, label in (("train", "training"), ("val", "validation")):
         if not counts[split]:
             raise Refused(
@@ -581,13 +650,47 @@ def prepare_run(
     if not isinstance(spec, dict):
         raise Refused("A run is a JSON object")
     workspace = Path(workspace)
-    questions, rows, report, meta = dataset(
+    questions, prepared, report, meta = dataset(
         spec.get("dataset"), workspace, base, spec.get("limits")
     )
+    try:
+        return _prepare_run(
+            spec,
+            workspace,
+            stamp,
+            download,
+            cache_dir,
+            emit,
+            fetch,
+            base,
+            questions,
+            prepared,
+            report,
+            meta,
+        )
+    finally:
+        if prepared is not None:
+            prepared.discard()  # saved by now, or refused: either way nothing is left
+
+
+def _prepare_run(
+    spec,
+    workspace,
+    stamp,
+    download,
+    cache_dir,
+    emit,
+    fetch,
+    base,
+    questions,
+    prepared,
+    report,
+    meta,
+):
     ref = spec.get("base_model")
     _, kind = base_model(ref, workspace, download, cache_dir, emit, fetch)
     hp, overrides, ignored = hyperparameters(kind, spec.get("hyperparameters"), spec.get("bounds"))
-    warnings = check_decisions(kind, questions, rows)
+    warnings = check_decisions(kind, questions, (report or meta)["labels"])
     if ignored:
         warnings.append(
             f"Not hyperparameters of the {kinds.NAME[kind]} trainer: {', '.join(ignored)}"
@@ -617,9 +720,7 @@ def prepare_run(
 
     if meta is None:  # checked above, saved only now that the run starts
         files = report.pop("files")
-        meta = engine.save_dataset(
-            report.pop("name"), questions, rows, report, files, workspace, reuse=True
-        )
+        meta = prepared.save(report.pop("name"), files, reuse=True)
     job = {
         "run_id": run_id,
         "dataset": meta["id"],

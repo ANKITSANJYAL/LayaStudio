@@ -368,6 +368,8 @@ I was charged twice this month… [SEP]
 
 **How much?** ~30 examples per label to start, 100+ to be solid; 200+ test decisions so the confidence interval is tight enough to act on. Run the **token budget check** first: the English model reads 512 tokens and the multilingual one 1,024, longer states are cut from the end silently, and option texts share a 192/256-token budget.
 
+**Large datasets.** A dataset does not have to fit in memory, at any step. The page streams the file to the studio's disk (`POST /api/uploads`, 1 MiB at a time, up to 64 GB or `SYSTEMONE_STUDIO_MAX_UPLOAD_MB`, if the disk has room for it three times over); the rows are read, checked and split a row at a time, and saved as `rows.jsonl` with an index of where each row starts. The token budget check and training read rows from disk as they need them, tokenize every state once into a cache beside the dataset (reused by later runs with the same tokenizer), and keep each epoch's encoded items and the best epoch's weights in a scratch file, not in memory. The rows, split and digest are exactly what the in-memory reader made of the same file. Details and measurements: [docs/large-datasets.md](docs/large-datasets.md).
+
 ## Recipes
 
 | Recipe | What trains | When |
@@ -392,6 +394,7 @@ Three things keep long inputs safe on a 16 GB machine, each found by measuring:
 - **Gradient checkpointing** turns on automatically for long batches: 13.6 GB → 2.9 GB at 512 tokens, at the same speed.
 - **Gradients are materialized every microbatch.** A lazy graph spanning microbatches, the gradient clip and the optimizer step peaked at 12.3 GB; the same epoch now peaks at 2.6 GB.
 - **MLX's buffer cache is capped.** Uncapped, it grew past 10 GB in a few dozen steps as batch shapes varied, and pushed the machine into swap.
+- **The dataset stays on disk.** Rows, state tokens, encoded items and the best epoch's weights are read from disk when used, so a dataset's size adds disk use, not memory ([docs/large-datasets.md](docs/large-datasets.md)).
 
 ## The checkpoint, and other hardware
 
@@ -526,7 +529,7 @@ The Train button downloads nothing: there, a base model is one this machine alre
 
 ## Privacy and security
 
-- Binds to `127.0.0.1` only, rejects other host names (DNS rebinding) and cross-origin requests, and accepts JSON bodies only, so a web page cannot drive it.
+- Binds to `127.0.0.1` only, rejects other host names (DNS rebinding) and cross-origin requests, and accepts JSON bodies only (and, on `/api/uploads` alone, a file as `application/octet-stream`, which a cross-site form cannot send), so a web page cannot drive it.
 - Every request needs this run's key, so other programs and other users on the same machine cannot drive it either. The start link sets it as a cookie (`HttpOnly`, `SameSite=Strict`, one per port) and drops it from the address bar; a script can send it as `Authorization: Bearer <key>`. A new random key is made at every start, unless `SYSTEMONE_STUDIO_TOKEN` chooses one. The jobs the studio starts never see it, and `systemone-studio train` never reads it.
 - Request bodies are read exactly as their `Content-Length` declares, and a client that stalls is dropped after two minutes.
 - The UI loads no external scripts, fonts or analytics, and runs only its own script (`/app.js`): a strict Content-Security-Policy enforces both.
@@ -553,6 +556,7 @@ sets both names ([`environment.py`](systemone_studio/environment.py)).
 | `SYSTEMONE_STUDIO_PARALLEL_VERIFY` | `LAYASTUDIO_PARALLEL_VERIFY` | `1`: it runs beside the converter whatever the device and memory (tests) |
 | `SYSTEMONE_STUDIO_PARALLEL_CONFORMANCE` | `LAYASTUDIO_PARALLEL_CONFORMANCE` | `0`: a NoulXP package's conformance recording waits for its export; `1`: it runs beside it whatever the threads and memory (tests) |
 | `SYSTEMONE_STUDIO_VERBOSE` | `LAYA_STUDIO_VERBOSE` | Any value: the server logs every request |
+| `SYSTEMONE_STUDIO_MAX_UPLOAD_MB` | `LAYASTUDIO_MAX_UPLOAD_MB` | The largest dataset file the page uploads, in MB; default 65536 (64 GB). The free disk space is checked as well |
 | `SYSTEMONE_STUDIO_TOKEN` | `LAYASTUDIO_TOKEN` | The studio's key for this run, 16-128 characters from `A-Z a-z 0-9 _ -`, instead of a new random one (for scripts); the studio removes it from its environment once read |
 
 `SYSTEMONE_STUDIO_PARENT` (`LAYASTUDIO_PARENT`) is internal: the job a child process belongs to.
@@ -563,7 +567,9 @@ sets both names ([`environment.py`](systemone_studio/environment.py)).
 |---|---|
 | [`systemone_studio/server.py`](systemone_studio/server.py) | The app in one file: JSON API + web UI, standard library only, no build step |
 | [`systemone_studio/engine.py`](systemone_studio/engine.py) | MLX engine: token analysis, LoRA training, calibration, evaluation, the job runner |
-| [`systemone_studio/datasets.py`](systemone_studio/datasets.py) | Datasets read, checked and split with the standard library alone, the same everywhere |
+| [`systemone_studio/datasets.py`](systemone_studio/datasets.py) | Datasets read, checked and split with the standard library alone, the same everywhere; streamed, a row at a time |
+| [`systemone_studio/rowstore.py`](systemone_studio/rowstore.py) | A saved dataset's rows on disk (`rows.jsonl` and its index), read by position or split |
+| [`systemone_studio/trainstore.py`](systemone_studio/trainstore.py) | What training keeps on disk: the state token cache, encoded items, the scratch folder |
 | [`systemone_studio/cloud.py`](systemone_studio/cloud.py) | The checks every fine-tune starts with, and `systemone-studio train --config`, a run with no UI |
 | [`systemone_studio/examples.py`](systemone_studio/examples.py) | Public example datasets, fetched from their URLs |
 | [`systemone_studio/snake.py`](systemone_studio/snake.py) | The Snake task: board rendering, planner teacher, dataset generation, unassisted benchmark |
