@@ -240,7 +240,7 @@ def pinned(ref):
         repo, revision = engine.hub_parts(ref.removeprefix("hub:"))
     except ValueError as error:
         raise Refused(str(error)) from None
-    if not revision or not COMMIT.match(revision):
+    if not revision or not COMMIT.fullmatch(revision):
         found = f"{revision!r} is not a full commit hash" if revision else "it names no revision"
         raise Refused(
             f"A downloaded base model is pinned to a commit, hub:{repo}@<commit> (40 hex "
