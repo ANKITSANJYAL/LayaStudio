@@ -1080,7 +1080,8 @@ def test_without_cache_dir_the_base_goes_to_the_environments_cache(tmp_path, mon
 
 
 @pytest.mark.parametrize(
-    "revision", ["", "@main", "@v1.0", "@0123456", f"@{COMMIT.upper()}", f"@{COMMIT}0"]
+    "revision",
+    ["", "@main", "@v1.0", "@0123456", f"@{COMMIT.upper()}", f"@{COMMIT}0", f"@{COMMIT}\n"],
 )
 def test_a_run_file_refuses_a_base_not_pinned_to_a_commit(tmp_path, hub, revision):
     """A branch or a tag can move between the platform's check and the GPU: a run from a file
