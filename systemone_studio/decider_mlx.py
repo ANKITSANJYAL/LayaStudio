@@ -25,7 +25,6 @@ from .engine import (
     WORKSPACE,
     check_id,
     class_weights,
-    load_dataset,
     lora_class,
     lora_scale,
     lora_variants,
@@ -228,30 +227,62 @@ def evaluate_rows(model, items, letters, pad_id, rows_per_batch=16):
 
 def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
     """The MLX trainer: decider_engine.torch_fit's steps, on Apple silicon."""
+    from .decider_engine import check_hyperparameters
+    from .trainstore import Scratch
+
+    check_hyperparameters(hp)  # before anything is written for the run
+    with Scratch(workspace / "runs" / check_id(spec["run_id"])) as scratch:
+        return _fit(spec, hp, emit, workspace, before_model, scratch)
+
+
+def _fit(spec, hp, emit, workspace, before_model, scratch):
     import mlx.core as mx
     import mlx.nn as nn
     import mlx.optimizers as optim
-    from mlx.utils import tree_flatten, tree_map, tree_unflatten
+    from mlx.utils import tree_flatten, tree_map
 
     from .decider_engine import check_hyperparameters
+    from .engine import (
+        dataset_dir,
+        open_dataset,
+        release,
+        restore_mlx_trainable,
+        save_mlx_trainable,
+    )
+    from .trainstore import MemoTokens, longest
 
     check_hyperparameters(hp)
     run_dir = workspace / "runs" / check_id(spec["run_id"])
-    questions, rows, meta = load_dataset(spec["dataset"], workspace)
+    questions, rows, meta = open_dataset(spec["dataset"], workspace)
+    scratch.keep(rows)
     base_dir = resolve_model_ref(spec["base_model"], workspace)
     cfg = decider.config(base_dir)
     tok = decider.Tokens(base_dir)
-    prompter = decider.Prompter(tok, cfg)
+    prompter = decider.Prompter(MemoTokens(tok), cfg)
     random.seed(hp["seed"])
     mx.random.seed(hp["seed"])
     rng = random.Random(hp["seed"])
 
     emit("phase", phase="prepare", message="Building Decider's prompt rows and the model (MLX)")
-    train_rows = [r for r in rows if r["split"] == "train"]
-    val_rows = [r for r in rows if r["split"] == "val"]
+    train_rows, val_rows = rows.split("train"), rows.split("val")
     weights = class_weights(train_rows, questions) if hp["class_weighting"] == "balanced" else None
-    val_items, _ = decider.encode_items(prompter, val_rows, questions, hp=hp)
-    probe, skipped = decider.training_probe(prompter, train_rows, questions, hp)
+    contexts = scratch.keep(
+        decider.context_cache(
+            prompter, base_dir, rows, meta, dataset_dir(spec["dataset"], workspace), hp
+        )
+    )
+    train_contexts = contexts.view(train_rows)
+    val_items, _ = decider.encode_items(
+        prompter,
+        val_rows,
+        questions,
+        hp=hp,
+        contexts=contexts.view(val_rows),
+        out=scratch.items("val"),
+    )
+    probe, skipped = decider.training_probe(
+        prompter, train_rows, questions, hp, contexts=train_contexts, out=scratch.items("probe")
+    )
     if not probe:
         raise ValueError("No training rows could be built in Decider's prompt")
     if before_model:
@@ -272,15 +303,17 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
     per_epoch = len(
         decider.token_batches(probe, hp["batch_size"], hp["batch_tokens"], random.Random(0))
     )
+    train_decisions, longest_tokens = len(probe), longest(probe)
+    release(probe)
     updates = math.ceil(per_epoch / hp["grad_accum"]) * hp["epochs"]
     emit(
         "info",
         trainable_params=trainable,
         total_params=total,
-        train_decisions=len(probe),
+        train_decisions=train_decisions,
         val_decisions=len(val_items),
         skipped_decisions=skipped,
-        longest_tokens=max(len(it["ids"]) for it in probe),
+        longest_tokens=longest_tokens,
         gradient_checkpointing=checkpoint,
         updates=updates,
         hyperparameters=hp,
@@ -317,11 +350,21 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
     mx.reset_peak_memory()
     loss0, acc0, _ = evaluate_rows(model, val_items, letters, pad_id)
     emit("epoch", epoch=0, val_loss=loss0, val_accuracy=acc0)
-    best = {"loss": loss0, "epoch": 0, "params": dict(tree_flatten(model.trainable_parameters()))}
+    best_path = scratch.path / "best.safetensors"
+    best = {"loss": loss0, "epoch": 0}
+    save_mlx_trainable(model, best_path)
     step, started, seen, stale, history = 0, time.perf_counter(), 0, 0, []
     for epoch in range(1, hp["epochs"] + 1):
         items, _ = decider.encode_items(
-            prompter, train_rows, questions, rng, hp["shuffle_options"], weights, hp
+            prompter,
+            train_rows,
+            questions,
+            rng,
+            hp["shuffle_options"],
+            weights,
+            hp,
+            contexts=train_contexts,
+            out=scratch.items("epoch"),
         )
         batches = decider.token_batches(items, hp["batch_size"], hp["batch_tokens"], rng)
         accum, count, running, done = None, 0, [], 0
@@ -353,11 +396,12 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
                     **step_progress(epoch, done, this_epoch, hp["epochs"], elapsed),
                 )
                 accum, count, running = None, 0, []
+        release(items)
         val_loss, val_acc, _ = evaluate_rows(model, val_items, letters, pad_id)
         improved = val_loss < best["loss"] - 1e-4
         if improved:
-            params = dict(tree_flatten(model.trainable_parameters()))
-            best, stale = {"loss": val_loss, "epoch": epoch, "params": params}, 0
+            best, stale = {"loss": val_loss, "epoch": epoch}, 0
+            save_mlx_trainable(model, best_path)
         else:
             stale += 1
         history.append({"epoch": epoch, "val_loss": val_loss, "val_accuracy": val_acc})
@@ -365,7 +409,7 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         if hp["patience"] and stale >= hp["patience"]:
             emit("log", message=f"Early stop: validation loss has not improved for {stale} epochs")
             break
-    model.update(tree_unflatten(list(best["params"].items())))
+    restore_mlx_trainable(model, best_path)
     emit("log", message=f"Kept epoch {best['epoch']} (validation loss {best['loss']:.4f})")
     seconds = time.perf_counter() - started
 
@@ -385,7 +429,7 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         "hyperparameters": hp,
         "trainable_params": trainable,
         "total_params": total,
-        "train_decisions": len(probe),
+        "train_decisions": train_decisions,
         "val_decisions": len(val_items),
         "skipped_decisions": skipped,
         "updates": step,

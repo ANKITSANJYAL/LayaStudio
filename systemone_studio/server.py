@@ -23,7 +23,10 @@ checkpoints stay in the workspace folder, which git ignores.
 """
 
 import argparse
+import errno
+import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -49,7 +52,14 @@ from .examples import catalog
 
 PACKAGE = Path(__file__).resolve().parent
 
+# A JSON request body, datasets sent as text in it included (the API before uploads).
 MAX_BODY = 512 * 2**20
+# Dataset files go to POST /api/uploads as they are, streamed to disk 1 MiB at a time: their
+# limit is the disk's, and this, which SYSTEMONE_STUDIO_MAX_UPLOAD_MB changes.
+MAX_UPLOAD = 64 * 2**30
+UPLOAD_CHUNK = 1 << 20
+UPLOAD_PATTERN = re.compile(r"[0-9a-f]{32}")
+STALE_UPLOAD_S = 24 * 3600
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,128}")
 
 
@@ -67,6 +77,24 @@ def studio_token(environ=None):
         name = environment.source("TOKEN", environ)
         raise SystemExit(f"{name} must be 16-128 characters from A-Z, a-z, 0-9, _ and -")
     return chosen
+
+
+def max_upload(environ=None):
+    """The largest dataset file the studio takes, in bytes: SYSTEMONE_STUDIO_MAX_UPLOAD_MB
+    (or LAYASTUDIO_MAX_UPLOAD_MB) when set, else MAX_UPLOAD."""
+    value = (environment.get("MAX_UPLOAD_MB", "", environ) or "").strip()
+    if not value:
+        return MAX_UPLOAD
+    if not re.fullmatch(r"\d{1,9}", value) or int(value) < 1:
+        raise SystemExit(f"{environment.source('MAX_UPLOAD_MB', environ)} is a whole number of MB")
+    return int(value) * 2**20
+
+
+def safe_file_name(name):
+    """A file's own name from what a client said: no folders, no control characters."""
+    name = re.sub(r"[\x00-\x1f\x7f]", "", str(name or "")).replace("\\", "/")
+    name = name.rsplit("/", 1)[-1].strip()[:200]
+    return name if name not in ("", ".", "..") else "dataset"
 
 
 TERMINAL = {"done": "done", "error": "failed", "cancelled": "cancelled"}
@@ -728,11 +756,13 @@ class Studio:
 
     def dataset(self, dataset_id):
         try:
-            questions, rows, meta = engine.load_dataset(dataset_id, self.workspace)
+            questions, store, meta = engine.open_dataset(dataset_id, self.workspace)
         except FileNotFoundError:
             raise ApiError(HTTPStatus.NOT_FOUND, f"No dataset {dataset_id}") from None
+        with store:  # 30 rows read from disk, not the dataset
+            rows = store.split("train")[:30]
         sample = []
-        for row in [r for r in rows if r["split"] == "train"][:30]:
+        for row in rows:
             state = row["state"] if isinstance(row["state"], str) else json.dumps(row["state"])
             sample.append(
                 {
@@ -765,23 +795,159 @@ class Studio:
         }
 
     def create_dataset(self, body):
+        """A dataset from uploaded files ({"train": {"upload", "name"}}, from /api/uploads) or,
+        as before, from texts in the body ({"train": {"text", "name"}}). Uploaded files are
+        read from disk a piece at a time and removed once their dataset is saved."""
         train = body.get("train") or {}
         test = body.get("test") or {}
-        if not train.get("text"):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "Choose a training file")
+        if not isinstance(train, dict) or not isinstance(test, dict):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "train and test are files")
+        name = (body.get("name") or train.get("name") or "dataset").strip()
         try:
+            seed = int(body.get("seed", 13))
+            if train.get("upload") or test.get("upload"):
+                return self._dataset_from_uploads(name, body.get("questions"), train, test, seed)
+            if not train.get("text"):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Choose a training file")
             return engine.create_dataset(
-                (body.get("name") or train.get("name") or "dataset").strip(),
+                name,
                 body.get("questions"),
                 train["text"],
                 train.get("name", "train.jsonl"),
                 test.get("text"),
                 test.get("name"),
-                int(body.get("seed", 13)),
+                seed,
                 workspace=self.workspace,
             )
-        except (ValueError, json.JSONDecodeError) as error:
+        except (ValueError, TypeError, json.JSONDecodeError) as error:
             raise ApiError(HTTPStatus.BAD_REQUEST, str(error)) from None
+
+    def _dataset_from_uploads(self, name, questions, train, test, seed):
+        made = []  # texts sent beside an upload are saved as uploads too, and removed after
+
+        def source(entry, default_name):
+            if entry.get("upload"):
+                path, info = self.upload_file(entry["upload"])
+                return path, entry.get("name") or info.get("name") or default_name
+            if entry.get("text"):
+                upload = self.store_upload(io.BytesIO(entry["text"].encode()), None, "text")
+                made.append(upload["upload"])
+                return self.upload_file(upload["upload"])[0], entry.get("name") or default_name
+            return None, None
+
+        try:
+            train_path, train_name = source(train, "train.jsonl")
+            if train_path is None:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Choose a training file")
+            test_path, test_name = source(test, None)
+            meta = engine.create_dataset_from_files(
+                name,
+                questions,
+                train_path,
+                train_name,
+                test_path,
+                test_name,
+                seed,
+                workspace=self.workspace,
+            )
+        finally:
+            for upload_id in made:
+                self.remove_upload(upload_id)
+        for entry in (train, test):
+            if entry.get("upload"):
+                self.remove_upload(entry["upload"])
+        return meta
+
+    # --- uploads: dataset files streamed to disk (POST /api/uploads), then named by their id
+
+    @property
+    def uploads(self):
+        return self.workspace / "uploads"
+
+    def max_upload(self):
+        try:
+            return max_upload()
+        except SystemExit:  # checked when the studio started; changed since
+            return MAX_UPLOAD
+
+    def store_upload(self, stream, length, name):
+        """Copy a request body (or any stream) to uploads/<id>.bin in 1 MiB pieces, with its
+        SHA-256: never the whole file in memory. length None reads to the end of the stream.
+        A file that stops short, or a disk that fills, leaves nothing behind."""
+        limit = self.max_upload()
+        if length is not None and length > limit:
+            raise ApiError(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                f"The file is {length / 2**20:,.0f} MB; the studio takes files up to "
+                f"{limit / 2**20:,.0f} MB (set SYSTEMONE_STUDIO_MAX_UPLOAD_MB to change it)",
+            )
+        self.uploads.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - STALE_UPLOAD_S
+        for old in self.uploads.iterdir():
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+        if length is not None:
+            try:  # room for the file, and for the dataset made from it
+                engine.check_disk_space(self.workspace, length, engine.DISK_FACTOR + 1)
+            except ValueError as error:
+                raise ApiError(HTTPStatus.INSUFFICIENT_STORAGE, str(error)) from None
+        upload_id = secrets.token_hex(16)
+        part = self.uploads / f"{upload_id}.part"
+        digest, size = hashlib.sha256(), 0
+        try:
+            with open(part, "wb") as f:
+                while length is None or size < length:
+                    want = UPLOAD_CHUNK if length is None else min(UPLOAD_CHUNK, length - size)
+                    chunk = stream.read(want)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
+                    if size > limit:
+                        raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "The file is too large")
+            if length is not None and size < length:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "The upload stopped before the whole file")
+            os.replace(part, self.uploads / f"{upload_id}.bin")
+            info = {
+                "upload": upload_id,
+                "name": safe_file_name(name),
+                "size": size,
+                "sha256": digest.hexdigest(),
+                "created": engine.now(),
+            }
+            engine.write_json(self.uploads / f"{upload_id}.json", info)
+            return info
+        except TimeoutError:
+            raise ApiError(HTTPStatus.REQUEST_TIMEOUT, "The file stopped arriving") from None
+        except OSError as error:
+            if error.errno == errno.ENOSPC:
+                self.remove_upload(upload_id)
+                raise ApiError(HTTPStatus.INSUFFICIENT_STORAGE, "The disk is full") from None
+            raise
+        finally:
+            part.unlink(missing_ok=True)
+
+    def upload_file(self, upload_id):
+        """(path, info) of a finished upload, by its id."""
+        if not isinstance(upload_id, str) or not UPLOAD_PATTERN.fullmatch(upload_id):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "Unknown upload")
+        path = self.uploads / f"{upload_id}.bin"
+        info = engine.read_json(self.uploads / f"{upload_id}.json")
+        if not info or not path.is_file():
+            raise ApiError(HTTPStatus.BAD_REQUEST, "That upload is gone: choose the file again")
+        return path, info
+
+    def remove_upload(self, upload_id):
+        if isinstance(upload_id, str) and UPLOAD_PATTERN.fullmatch(upload_id):
+            for suffix in (".bin", ".json", ".part"):
+                try:
+                    (self.uploads / f"{upload_id}{suffix}").unlink()
+                except OSError:
+                    pass
 
     def analyze(self, dataset_id, ref):
         try:
@@ -842,7 +1008,7 @@ class Studio:
                 shutil.rmtree(self.workspace / "runs" / run["run_id"], ignore_errors=True)
                 raise
         if kind == "evaluate":
-            engine.load_dataset(body["dataset"], self.workspace)
+            engine.dataset_dir(body["dataset"], self.workspace)
             engine.resolve_model_ref(body["model"], self.workspace)
             return self.jobs.start(
                 "evaluate",
@@ -984,8 +1150,9 @@ class Studio:
             )
             or {}
         )
-        questions, rows, _ = engine.load_dataset(run["dataset"], self.workspace)
-        states = {r["id"]: r["state"] for r in rows}
+        questions = engine.read_json(
+            engine.dataset_dir(run["dataset"], self.workspace) / "questions.json"
+        )
         base_index = {(r["row"], r["qid"]): r for r in base.get("records", [])}
         out = []
         for rec in tuned["records"]:
@@ -996,14 +1163,11 @@ class Studio:
                 continue
             qdef = questions[rec["qid"]]
             names = engine.option_names(qdef)
-            state = states.get(rec["row"], "")
-            state = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
             other = base_index.get((rec["row"], rec["qid"]))
             out.append(
                 {
                     "row": rec["row"],
                     "question": rec["qid"],
-                    "state": state[:800],
                     "gold": names[gold],
                     "predicted": names[engine.argmax(rec["p"])],
                     "confidence": max(rec["p"]),
@@ -1012,7 +1176,23 @@ class Studio:
                 }
             )
         out.sort(key=lambda e: -e["confidence"])
-        return {"count": len(out), "errors": out[:limit]}
+        shown = out[:limit]
+        # The states of the rows shown, and only those: one pass over the rows from disk.
+        wanted = {e["row"] for e in shown}
+        states = {}
+        if wanted:
+            _, store, _ = engine.open_dataset(run["dataset"], self.workspace)
+            with store:
+                for row in store:
+                    if row["id"] in wanted:
+                        states[row["id"]] = row["state"]
+                        if len(states) == len(wanted):
+                            break
+        for entry in shown:
+            state = states.get(entry["row"], "")
+            state = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+            entry["state"] = state[:800]
+        return {"count": len(out), "errors": shown}
 
     def delete(self, kind, item_id):
         engine.check_id(item_id)
@@ -1233,6 +1413,21 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             raise ApiError(HTTPStatus.BAD_REQUEST, "Invalid JSON body") from None
 
+    def _upload(self, query):
+        """A dataset file as the request's body, exactly as declared, to disk as it arrives."""
+        if not (self.headers.get("Content-Type") or "").startswith("application/octet-stream"):
+            raise ApiError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Send the file as application/octet-stream"
+            )
+        if self.headers.get("Transfer-Encoding"):
+            raise ApiError(HTTPStatus.LENGTH_REQUIRED, "Send the file with a Content-Length")
+        declared = (self.headers.get("Content-Length") or "").strip()
+        if not re.fullmatch(r"\d{1,15}", declared):
+            raise ApiError(HTTPStatus.LENGTH_REQUIRED, "Send the file with a Content-Length")
+        if int(declared) == 0:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "The file is empty")
+        return self.studio.store_upload(self.rfile, int(declared), query.get("name"))
+
     def _dispatch(self, method):
         if not self._allowed():
             return self._send(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
@@ -1296,6 +1491,8 @@ class Handler(BaseHTTPRequestHandler):
                         HTTPStatus.OK,
                         studio.errors(route[1], query.get("question"), count(query, "limit", 60)),
                     )
+            elif method == "POST" and route == ["uploads"]:
+                return self._send(HTTPStatus.CREATED, self._upload(query))
             elif method == "POST":
                 body = self._body()
                 if route == ["datasets"]:
@@ -1398,6 +1595,7 @@ def main(argv=None):
 
     port = find_port(args.port)
     token = studio_token()
+    max_upload()  # a bad SYSTEMONE_STUDIO_MAX_UPLOAD_MB stops the start, not an upload
     # Read once, then gone: the jobs this studio starts never call its API, so they never
     # see the key (a child inherits this process's environment).
     for name in environment.names("TOKEN"):
@@ -2045,6 +2243,23 @@ function delta(a, b, lowerBetter = false, asPct = true) {
   return `<span class="${Math.abs(d) < 1e-9 ? "muted" : good ? "up" : "down"}">${txt}</span>`;
 }
 function readFile(input) { const f = input.files[0]; return f ? f.text().then(text => ({name: f.name, text})) : Promise.resolve(null); }
+// A dataset file goes to the studio as it is, streamed to its disk: the page never holds its text,
+// so a file of any size the disk has room for can be uploaded. onProgress(fraction) as it goes.
+function uploadFile(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/uploads?name=" + encodeURIComponent(file.name));
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = e => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
+    xhr.onload = () => {
+      if (xhr.status === 401) { location.reload(); return reject(new Error("This studio needs its key")); }
+      let data = {}; try { data = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data); else reject(new Error(data.error || xhr.statusText));
+    };
+    xhr.onerror = () => reject(new Error("The upload failed: is the studio still running?"));
+    xhr.send(file);
+  });
+}
 
 // ------------------------------------------------------------------ charts
 function lineChart(series, {height = 180, width = 640, xLabel = "", yLabel = "", yMin = null, yMax = null} = {}) {
@@ -2406,11 +2621,18 @@ async function viewDatasets() {
     const btn = $("#dscreate"), msg = $("#dsmsg");
     let questions;
     try { questions = JSON.parse($("#dsq").value); } catch (e) { msg.textContent = "Questions are not valid JSON: " + e.message; return; }
-    const train = await readFile($("#dstrain")), test = await readFile($("#dstest"));
-    if (!train) { msg.textContent = "Choose a file with labeled rows."; return; }
-    btn.disabled = true; msg.textContent = "Parsing…";
+    const trainFile = $("#dstrain").files[0], testFile = $("#dstest").files[0];
+    if (!trainFile) { msg.textContent = "Choose a file with labeled rows."; return; }
+    btn.disabled = true;
     try {
-      const meta = await api("/api/datasets", {method: "POST", body: {name: $("#dsname").value || train.name.replace(/\.[^.]+$/, ""), questions, train, test}});
+      const send = async (f, what) => {
+        if (!f) return null;
+        const up = await uploadFile(f, x => { msg.textContent = `Uploading the ${what} file… ${Math.round(x * 100)}%`; });
+        return {name: f.name, upload: up.upload};
+      };
+      const train = await send(trainFile, "training"), test = await send(testFile, "test");
+      msg.textContent = "Checking and splitting the rows…";
+      const meta = await api("/api/datasets", {method: "POST", body: {name: $("#dsname").value || trainFile.name.replace(/\.[^.]+$/, ""), questions, train, test}});
       toast(`Created ${meta.name}: ${meta.rows.train} train · ${meta.rows.val} val · ${meta.rows.test} test` + (meta.error_count ? ` · ${meta.error_count} rows skipped` : ""));
       location.hash = "#/datasets/" + meta.id;
     } catch (e) { msg.textContent = e.message; btn.disabled = false; }

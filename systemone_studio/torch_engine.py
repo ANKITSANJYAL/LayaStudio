@@ -11,6 +11,7 @@ tensor code differs.
 """
 
 import math
+import os
 import random
 import shutil
 import time
@@ -30,22 +31,26 @@ from .engine import (
     calibrated_ece,
     check_id,
     class_weights,
+    dataset_dir,
     encoder_config,
     encoder_items,
     encoder_kind,
+    encoder_state_cache,
     encoder_tokenizer,
-    load_dataset,
     lora_scale,
     lora_variants,
     make_batches,
     nll_at,
     now,
+    open_dataset,
+    release,
     resolve_model_ref,
     safetensors_header,
     step_progress,
     upstream_name,
     write_json,
 )
+from .trainstore import Scratch, longest
 
 
 def lora_linear():
@@ -454,14 +459,55 @@ def schedule_factor(warm, updates):
     return factor
 
 
+def save_trainable(model, path):
+    """The trainable parameters, to disk (written whole, then renamed into place): the best
+    epoch's weights wait there, not as a second copy in memory."""
+    import torch
+
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    state = {n: p.detach() for n, p in model.named_parameters() if p.requires_grad}
+    torch.save(state, tmp)
+    os.replace(tmp, path)
+
+
+def load_trainable(path):
+    """save_trainable's tensors, mapped from the file rather than read into memory."""
+    import torch
+
+    return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+
+
+def restore_trainable(model, path):
+    """Copy save_trainable's tensors back into the model, one tensor at a time."""
+    import torch
+
+    saved = load_trainable(path)
+    with torch.no_grad():
+        parameters = dict(model.named_parameters())
+        for name, value in saved.items():
+            parameters[name].copy_(value.to(parameters[name].device))
+    del saved
+
+
 def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
     """Train, pick the best epoch, calibrate and save. Returns a training summary.
-    before_model: called once the rows are encoded, before the model loads (the baseline)."""
+    before_model: called once the rows are encoded, before the model loads (the baseline).
+
+    Rows are read from disk split by split, states come from the dataset's token cache,
+    encoded items and the best weights live in the run's scratch folder (trainstore),
+    removed when training ends, however it ends."""
+    with Scratch(workspace / "runs" / check_id(spec["run_id"])) as scratch:
+        return _fit(spec, hp, emit, workspace, before_model, scratch)
+
+
+def _fit(spec, hp, emit, workspace, before_model, scratch):
     import torch
 
     device = runtime.torch_device()
     run_dir = workspace / "runs" / check_id(spec["run_id"])
-    questions, rows, meta = load_dataset(spec["dataset"], workspace)
+    questions, rows, meta = open_dataset(spec["dataset"], workspace)
+    scratch.keep(rows)
     base_dir = resolve_model_ref(spec["base_model"], workspace)
     kind = encoder_kind(base_dir)
     cfg = encoder_config(base_dir, kind)
@@ -476,39 +522,49 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         phase="prepare",
         message=f"Tokenizing and building the model on {runtime.device_label(device)}",
     )
-    train_rows = [r for r in rows if r["split"] == "train"]
-    val_rows = [r for r in rows if r["split"] == "val"]
+    train_rows, val_rows = rows.split("train"), rows.split("val")
     weights = class_weights(train_rows, questions) if hp["class_weighting"] == "balanced" else None
-    val_items, _ = encode(tok, cfg, val_rows, questions)
-    probe, skipped = encode(tok, cfg, train_rows, questions)
+    states = scratch.keep(
+        encoder_state_cache(
+            kind, base_dir, tok, cfg, rows, meta, dataset_dir(spec["dataset"], workspace)
+        )
+    )
+    train_states = states.view(train_rows)
+    val_items, _ = encode(
+        tok, cfg, val_rows, questions, states=states.view(val_rows), out=scratch.items("val")
+    )
+    probe, skipped = encode(
+        tok, cfg, train_rows, questions, states=train_states, out=scratch.items("probe")
+    )
     if not probe:
         raise ValueError("No training decisions fit the model's token budget")
+    train_decisions, longest_tokens = len(probe), longest(probe)
+    release(probe)
     if before_model:
         before_model()
     model, cfg = load_training_model(base_dir, hp, device)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     trainable = sum(p.numel() for p in trainable_params)
     total = sum(p.numel() for p in model.parameters())
-    longest = max(len(it["ids"]) for it in probe)
     checkpoint = hp["grad_checkpoint"] == "on" or (
         hp["grad_checkpoint"] == "auto"
         and hp["method"] != "head"
-        and hp["batch_size"] * longest > 2048
+        and hp["batch_size"] * longest_tokens > 2048
     )
     if checkpoint and hasattr(model.encoder, "gradient_checkpointing_enable"):
         model.encoder.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False}
         )
-    per_epoch = math.ceil(len(probe) / hp["batch_size"])
+    per_epoch = math.ceil(train_decisions / hp["batch_size"])
     updates = math.ceil(per_epoch / hp["grad_accum"]) * hp["epochs"]
     emit(
         "info",
         trainable_params=trainable,
         total_params=total,
-        train_decisions=len(probe),
+        train_decisions=train_decisions,
         val_decisions=len(val_items),
         skipped_decisions=skipped,
-        longest_tokens=longest,
+        longest_tokens=longest_tokens,
         gradient_checkpointing=checkpoint,
         updates=updates,
         hyperparameters=hp,
@@ -541,23 +597,29 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         hits = sum(int(z.argmax()) == int(t.argmax()) for _, z, t in triples)
         return loss, hits / max(1, len(triples))
 
-    def trainable_state():
-        return {
-            n: p.detach().to("cpu", copy=True)
-            for n, p in model.named_parameters()
-            if p.requires_grad
-        }
+    best_path = scratch.path / "best.pt"
 
     emit("phase", phase="train", message=f"Training {hp['epochs']} epochs, {updates} updates")
     model.train()
     reset_peak(torch, device)
     loss0, acc0 = val_metrics()
     emit("epoch", epoch=0, val_loss=loss0, val_accuracy=acc0)
-    best = {"loss": loss0, "epoch": 0, "params": trainable_state()}
+    best = {"loss": loss0, "epoch": 0}
+    save_trainable(model, best_path)
     step, started, seen, stale, history = 0, time.perf_counter(), 0, 0, []
     for epoch in range(1, hp["epochs"] + 1):
         sigma = 0.4 + (0.1 - 0.4) * ((epoch - 1) / max(1, hp["epochs"] - 1))
-        items, _ = encode(tok, cfg, train_rows, questions, rng, hp["shuffle_options"], weights)
+        items, _ = encode(
+            tok,
+            cfg,
+            train_rows,
+            questions,
+            rng,
+            hp["shuffle_options"],
+            weights,
+            states=train_states,
+            out=scratch.items("epoch"),
+        )
         batches = make_batches(items, hp["batch_size"], rng)
         count, running, done = 0, [], 0
         this_epoch = math.ceil(len(batches) / hp["grad_accum"])
@@ -592,10 +654,12 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
                     **step_progress(epoch, done, this_epoch, hp["epochs"], elapsed),
                 )
                 count, running = 0, []
+        release(items)
         val_loss, val_acc = val_metrics()
         improved = val_loss < best["loss"] - 1e-4
         if improved:
-            best, stale = {"loss": val_loss, "epoch": epoch, "params": trainable_state()}, 0
+            best, stale = {"loss": val_loss, "epoch": epoch}, 0
+            save_trainable(model, best_path)
         else:
             stale += 1
         history.append({"epoch": epoch, "val_loss": val_loss, "val_accuracy": val_acc})
@@ -603,10 +667,7 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         if hp["patience"] and stale >= hp["patience"]:
             emit("log", message=f"Early stop: validation loss has not improved for {stale} epochs")
             break
-    with torch.no_grad():
-        parameters = dict(model.named_parameters())
-        for name, value in best["params"].items():
-            parameters[name].copy_(value.to(parameters[name].device))
+    restore_trainable(model, best_path)
     emit("log", message=f"Kept epoch {best['epoch']} (validation loss {best['loss']:.4f})")
     seconds = time.perf_counter() - started
 
@@ -639,7 +700,7 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         "hyperparameters": hp,
         "trainable_params": trainable,
         "total_params": total,
-        "train_decisions": len(probe),
+        "train_decisions": train_decisions,
         "val_decisions": len(val_items),
         "skipped_decisions": skipped,
         "updates": step,
