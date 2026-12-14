@@ -14,7 +14,9 @@ Nothing here sends data anywhere. Training and evaluation jobs run with HF_HUB_O
 only explicit model downloads and the optional public example datasets use the network.
 """
 
+import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -24,11 +26,14 @@ import shutil
 import signal
 import struct
 import sys
+import tempfile
 import time
 import traceback
+from array import array
+from contextlib import ExitStack
 from pathlib import Path
 
-from . import datasets, environment
+from . import datasets, environment, rowstore
 from .datasets import (  # noqa: F401 - engine.<name> is how the trainers and the server reach them
     SPLITS,
     STATE_KEYS,
@@ -199,6 +204,13 @@ def check_id(value):
 # ----------------------------------------------------------------------------- datasets
 
 
+# Room an upload needs on disk while it is read: the rows between the two passes, and the
+# saved rows (JSON can be larger than the CSV it came from), beside the file itself.
+DISK_FACTOR = 3
+DISK_SLACK = 64 * 2**20
+STALE_TMP_S = 24 * 3600
+
+
 def create_dataset(
     name,
     questions,
@@ -210,51 +222,290 @@ def create_dataset(
     workspace=WORKSPACE,
     example=None,
 ):
-    """Check, split and save a dataset: datasets.validate, then save_dataset."""
-    questions, rows, report = datasets.validate(
-        questions, train_text, train_name, test_text, test_name, seed
-    )
+    """Check, split and save a dataset from texts: datasets.check, written as it is read.
+    The same rows, split and digest as datasets.validate of the same texts."""
+    size = sum(len(text.encode()) for text in (train_text, test_text) if text)
+    train = (io.StringIO(train_text or "", newline=""), train_name)
+    test = (io.StringIO(test_text, newline=""), test_name) if test_text else None
     files = {"train": train_name, "test": test_name}
-    return save_dataset(name, questions, rows, report, files, workspace, example)
+    return ingest(name, questions, train, test, seed, files, size, workspace, example)
+
+
+def text_size(path):
+    """The bytes of a file's text: its size, less a UTF-8 BOM, which the page's reader (and
+    so the studio, before files were uploaded whole) never counted."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        return size - 3 if f.read(3) == b"\xef\xbb\xbf" else size
+
+
+def create_dataset_from_files(
+    name,
+    questions,
+    train_path,
+    train_name,
+    test_path=None,
+    test_name=None,
+    seed=13,
+    workspace=WORKSPACE,
+    example=None,
+    errors="replace",
+    max_bytes=None,
+    max_rows=None,
+    reuse=False,
+):
+    """create_dataset from files on disk, read a bounded piece at a time: no file, row list
+    or row text is ever whole in memory. errors: how bytes that are not UTF-8 are read -
+    "replace" as a browser reads a file (the studio's uploads), "strict" to refuse them.
+    An empty test file is no test file, as an empty test text was."""
+    size = text_size(train_path)
+    has_test = bool(test_path) and os.path.getsize(test_path) > 0
+    if has_test:
+        size += text_size(test_path)
+    files = {"train": train_name, "test": test_name if has_test else None}
+    with ExitStack() as stack:
+        train = (stack.enter_context(datasets.open_text(train_path, errors)), train_name)
+        test = None
+        if has_test:
+            test = (stack.enter_context(datasets.open_text(test_path, errors)), test_name)
+        return ingest(
+            name,
+            questions,
+            train,
+            test,
+            seed,
+            files,
+            size,
+            workspace,
+            example,
+            max_bytes=max_bytes,
+            max_rows=max_rows,
+            reuse=reuse,
+        )
+
+
+def check_disk_space(workspace, size, factor=DISK_FACTOR):
+    """Refuse, before reading, a dataset the workspace's disk has no room for."""
+    workspace.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(workspace).free
+    need = size * factor + DISK_SLACK
+    if free < need:
+        raise ValueError(
+            f"Not enough free disk space to save this dataset: about {need / 2**20:,.0f} MB "
+            f"is needed and {free / 2**20:,.0f} MB is free"
+        )
+
+
+def scratch_dir(workspace, prefix):
+    """A new private folder under workspace/tmp (the same disk as the datasets, so a finished
+    one is renamed into place), after removing what crashed runs left there a day ago."""
+    root = Path(workspace) / "tmp"
+    root.mkdir(parents=True, exist_ok=True)
+    cutoff = time.time() - STALE_TMP_S
+    for old in root.glob(f"{prefix}*"):
+        try:
+            if old.stat().st_mtime < cutoff:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+
+
+def _finalize(folder, workspace, dataset_id, sha256, reuse):
+    """Move a complete dataset folder to datasets/<id> in one rename: a dataset is there
+    whole or not at all. The same dataset saved before is that one with reuse, else an error."""
+    path = Path(workspace) / "datasets" / dataset_id
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if folder is not None and not path.exists():
+        try:
+            os.rename(folder, path)
+            return None
+        except OSError:
+            if not path.exists():  # not a race with the same dataset: a real failure
+                raise
+    meta = read_json(path / "meta.json")
+    if reuse and meta and meta.get("sha256") == sha256:
+        return meta
+    raise ValueError(f"This exact dataset already exists as {dataset_id}")
+
+
+class PreparedDataset:
+    """A dataset read, checked, split and written to a private folder (prepare_dataset), not
+    yet in datasets/: save() renames it into place, discard() removes it. questions and
+    report are what datasets.validate would have returned beside the rows."""
+
+    def __init__(self, workspace, work, questions, report, size, seconds):
+        self.workspace, self.work = Path(workspace), work
+        self.questions, self.report = questions, report
+        self.size, self.seconds = size, seconds
+
+    def save(self, name, files, example=None, reuse=False):
+        folder = self.work / "dataset"
+        report = self.report
+        dataset_id = f"{slugify(name, 'dataset')}-{report['sha256'][:8]}"
+        stored = sum(os.path.getsize(folder / f) for f in (rowstore.ROWS, rowstore.INDEX))
+        write_json(folder / "questions.json", self.questions)
+        meta = {
+            "id": dataset_id,
+            "name": name,
+            "example": example,
+            "created": now(),
+            "files": files,
+            **report,
+            "ingest": {
+                "bytes": self.size,
+                "rows_read": sum(report["rows"].values()) + report["error_count"],
+                "rows_kept": sum(report["rows"].values()),
+                "rows_rejected": report["error_count"],
+                "seconds": self.seconds,
+                "stored_bytes": stored,
+                "storage": f"rows.jsonl + rows.index v{rowstore.VERSION}",
+            },
+        }
+        write_json(folder / "meta.json", meta)
+        try:
+            return _finalize(folder, self.workspace, dataset_id, report["sha256"], reuse) or meta
+        finally:
+            self.discard()
+
+    def discard(self):
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def prepare_dataset(
+    questions,
+    train,
+    test,
+    seed,
+    size,
+    workspace=WORKSPACE,
+    max_bytes=None,
+    max_rows=None,
+    progress=None,
+):
+    """Read, check and split a dataset in two streaming passes (datasets.check) into a private
+    folder under workspace/tmp: train and test are (stream, filename), test None. Rows go to a
+    spool file between the passes and straight to rows.jsonl in the second. Returns a
+    PreparedDataset; raises ValueError for what cannot train, leaving nothing behind."""
+    workspace = Path(workspace)
+    if max_bytes is None or size <= max_bytes:
+        check_disk_space(workspace, size)
+    work = scratch_dir(workspace, "ingest-")
+    started = time.perf_counter()
+    try:
+        folder = work / "dataset"
+        folder.mkdir()
+        spool = datasets.FileSpool(work / "spool.jsonl")
+        writer = rowstore.RowWriter(folder)
+        try:
+            questions, report = datasets.check(
+                questions,
+                train[0],
+                train[1],
+                test[0] if test else None,
+                test[1] if test else None,
+                seed,
+                max_bytes,
+                max_rows,
+                size=size,
+                spool=spool,
+                sink=writer.append,
+                progress=progress,
+            )
+            writer.close()
+        finally:
+            writer.abort()
+            spool.close()
+        (work / "spool.jsonl").unlink()
+        seconds = round(time.perf_counter() - started, 3)
+        return PreparedDataset(workspace, work, questions, report, size, seconds)
+    except BaseException as error:
+        shutil.rmtree(work, ignore_errors=True)
+        if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+            raise ValueError("The disk filled up while the dataset was saved") from error
+        raise
+
+
+def ingest(
+    name,
+    questions,
+    train,
+    test,
+    seed,
+    files,
+    size,
+    workspace=WORKSPACE,
+    example=None,
+    max_bytes=None,
+    max_rows=None,
+    reuse=False,
+    progress=None,
+):
+    """prepare_dataset, then save it as datasets/<id>: renamed into place only when complete.
+    Returns the dataset's meta."""
+    prepared = prepare_dataset(
+        questions, train, test, seed, size, workspace, max_bytes, max_rows, progress
+    )
+    try:
+        return prepared.save(name, files, example, reuse)
+    finally:
+        prepared.discard()
 
 
 def save_dataset(
     name, questions, rows, report, files, workspace=WORKSPACE, example=None, reuse=False
 ):
     """Save a checked dataset (datasets.validate) as datasets/<id>: questions.json,
-    rows.jsonl and meta.json. reuse: the same rows saved before are that dataset, not an error."""
+    rows.jsonl (and its index) and meta.json. reuse: the same rows saved before are that
+    dataset, not an error."""
+    workspace = Path(workspace)
     dataset_id = f"{slugify(name, 'dataset')}-{report['sha256'][:8]}"
-    path = workspace / "datasets" / dataset_id
-    if path.exists():
-        meta = read_json(path / "meta.json")
-        if reuse and meta and meta.get("sha256") == report["sha256"]:
-            return meta
-        raise ValueError(f"This exact dataset already exists as {dataset_id}")
-    path.mkdir(parents=True)
-    write_json(path / "questions.json", questions)
-    with open(path / "rows.jsonl", "w") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    meta = {
-        "id": dataset_id,
-        "name": name,
-        "example": example,
-        "created": now(),
-        "files": files,
-        **report,
-    }
-    write_json(path / "meta.json", meta)
-    return meta
+    if (workspace / "datasets" / dataset_id).exists():
+        return _finalize(None, workspace, dataset_id, report["sha256"], reuse)
+    work = scratch_dir(workspace, "save-")
+    try:
+        folder = work / "dataset"
+        folder.mkdir()
+        write_json(folder / "questions.json", questions)
+        rowstore.write_rows(folder, rows)
+        meta = {
+            "id": dataset_id,
+            "name": name,
+            "example": example,
+            "created": now(),
+            "files": files,
+            **report,
+        }
+        write_json(folder / "meta.json", meta)
+        return _finalize(folder, workspace, dataset_id, report["sha256"], reuse) or meta
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
-def load_dataset(dataset_id, workspace=WORKSPACE):
-    path = workspace / "datasets" / check_id(dataset_id)
+def dataset_dir(dataset_id, workspace=WORKSPACE):
+    path = Path(workspace) / "datasets" / check_id(dataset_id)
+    if not (path / "questions.json").is_file():
+        raise FileNotFoundError(f"Dataset {dataset_id} does not exist")
+    return path
+
+
+def open_dataset(dataset_id, workspace=WORKSPACE):
+    """(questions, rows, meta) with rows a rowstore.RowStore: read from disk as they are
+    used (rows.split("train"), rows[i], iteration). Close it, or use it in a with block."""
+    path = dataset_dir(dataset_id, workspace)
     questions = read_json(path / "questions.json")
     if questions is None:
         raise FileNotFoundError(f"Dataset {dataset_id} does not exist")
-    with open(path / "rows.jsonl") as f:
-        rows = [json.loads(line) for line in f if line.strip()]
-    return questions, rows, read_json(path / "meta.json", {})
+    return questions, rowstore.RowStore(path), read_json(path / "meta.json", {})
+
+
+def load_dataset(dataset_id, workspace=WORKSPACE):
+    """(questions, rows, meta) with every row in a list. For a few rows or a split, prefer
+    open_dataset, which reads only what is used."""
+    questions, store, meta = open_dataset(dataset_id, workspace)
+    with store:
+        rows = list(store)
+    return questions, rows, meta
 
 
 # ----------------------------------------------------------------------------- models
@@ -388,24 +639,47 @@ def upstream_name(name):
 
 
 def percentile(values, q):
-    if not values:
+    """The q-th value of the sorted values (nearest rank), for a list or a compact array."""
+    if len(values) == 0:
         return 0
-    values = sorted(values)
-    return values[min(len(values) - 1, int(round(q * (len(values) - 1))))]
+    import numpy as np
+
+    ordered = np.sort(np.asarray(values))
+    return ordered[min(len(ordered) - 1, int(round(q * (len(ordered) - 1))))].item()
 
 
 def analyze_dataset(dataset_id, model_dir, workspace=WORKSPACE):
-    """Token budget report: truncated states, clipped option labels, thin classes."""
+    """Token budget report: truncated states, clipped option labels, thin classes.
+
+    One pass over the rows from disk, with each state's token count from the dataset's token
+    cache (encoder_state_cache): made here the first time, and read again by training and by
+    every later analysis with the same tokenizer, instead of tokenizing every state again."""
     Tokenizer = laya_mlx_module("tokenizer").Tokenizer
 
-    questions, rows, meta = load_dataset(dataset_id, workspace)
-    tok = Tokenizer(Path(model_dir) / "tokenizer")
-    cfg = read_json(Path(model_dir) / "rl_agent_config.json")
-    max_len, head_len = cfg.get("max_len", 512), cfg.get("head_max_len", 192)
-    state_tokens = [
-        len(tok(serialize_state(r["state"]).replace(tok.mask_token, " "))["input_ids"])
-        for r in rows
-    ]
+    questions, store, meta = open_dataset(dataset_id, workspace)
+    with store:
+        tok = Tokenizer(Path(model_dir) / "tokenizer")
+        cfg = read_json(Path(model_dir) / "rl_agent_config.json")
+        max_len, head_len = cfg.get("max_len", 512), cfg.get("head_max_len", 192)
+        prefixes = {}
+        for qid, qdef in questions.items():
+            q = internal_question(qdef)
+            ids, markers = build_prefix(tok, q, head_len)
+            prefixes[qid] = (q, ids, markers, max(0, max_len - len(ids) - 1))
+        folder = dataset_dir(dataset_id, workspace)
+        cache = encoder_state_cache("laya", model_dir, tok, cfg, store, meta, folder)
+        try:
+            state_tokens = array("I")
+            labeled = dict.fromkeys(questions, 0)
+            truncated = dict.fromkeys(questions, 0)
+            for i, row in enumerate(store):
+                n = cache.full_length(i)
+                state_tokens.append(n)
+                for qid in row["targets"]:
+                    labeled[qid] += 1
+                    truncated[qid] += n > prefixes[qid][3]
+        finally:
+            cache.close()
     report = {
         "model_dir": str(model_dir),
         "max_len": max_len,
@@ -419,21 +693,18 @@ def analyze_dataset(dataset_id, model_dir, workspace=WORKSPACE):
         "warnings": [],
     }
     for qid, qdef in questions.items():
-        q = internal_question(qdef)
+        q, ids, markers, room = prefixes[qid]
         options = render_options(q)
-        ids, markers = build_prefix(tok, q, head_len)
-        room = max(0, max_len - len(ids) - 1)
         full = [1 + min(48, len(tok(" " + o)["input_ids"])) for o in options]
         used = [b - a for a, b in zip(markers, markers[1:] + [len(ids) - 1])]
         clipped = [option_labels(qdef)[i] for i, (f, u) in enumerate(zip(full, used)) if u < f]
         lost = sum(m >= max_len for m in markers)
-        labeled = [n for r, n in zip(rows, state_tokens) if qid in r["targets"]]
-        truncated = sum(n > room for n in labeled)
+        n_labeled, n_truncated = labeled[qid], truncated[qid]
         report["questions"][qid] = {
             "prefix_tokens": len(ids),
             "state_room": room,
-            "labeled_rows": len(labeled),
-            "truncated_rows": truncated,
+            "labeled_rows": n_labeled,
+            "truncated_rows": n_truncated,
             "options": len(options),
             "clipped_options": clipped,
             "lost_options": lost,
@@ -450,9 +721,9 @@ def analyze_dataset(dataset_id, model_dir, workspace=WORKSPACE):
                 f"{min(used)} tokens by the {head_len}-token option budget, so similar labels "
                 "can become indistinguishable. Fine-tuning helps; shorter criteria help more."
             )
-        if labeled and truncated / len(labeled) > 0.02:
+        if n_labeled and n_truncated / n_labeled > 0.02:
             report["warnings"].append(
-                f"{qid}: {truncated} of {len(labeled)} rows ({truncated / len(labeled):.0%}) are "
+                f"{qid}: {n_truncated} of {n_labeled} rows ({n_truncated / n_labeled:.0%}) are "
                 f"longer than the {room} state tokens left after the question; their endings are "
                 "silently cut. Put the decisive text first, shorten states, or use the 1,024-token "
                 "multilingual model."
@@ -489,18 +760,76 @@ def analyze_dataset(dataset_id, model_dir, workspace=WORKSPACE):
 # ----------------------------------------------------------------------------- training
 
 
-def encode_items(tok, cfg, rows, questions, rng=None, shuffle=False, weights=None):
-    """Tokenize (row, question) pairs; shuffled choice options keep targets aligned."""
+def laya_state_ids(tok, state):
+    """A state's token ids as laya_mlx's build_sequence makes them (before its truncation)."""
+    return tok(serialize_state(state).replace(tok.mask_token, " "), add_special_tokens=False)[
+        "input_ids"
+    ]
+
+
+def sequence_from_state(tok, state_ids, q, max_len, head_len, order):
+    """laya_mlx's build_sequence (truncate_left=False) with the state already tokenized
+    (laya_state_ids, cut to at least max_len): the same ids and markers, without tokenizing
+    the state again. tests/test_trainstore.py checks the two agree."""
+    ids, markers = build_prefix(tok, q, head_len, order)
+    room = max(0, max_len - len(ids) - 1)
+    ids = ids + state_ids[:room] + [tok.sep_token_id]
+    return ids[:max_len], [m for m in markers if m < max_len]
+
+
+def encoder_state_cache(kind, model_dir, tok, cfg, rows, meta, folder):
+    """The dataset's state token ids for an encoder checkpoint's tokenizer (trainstore),
+    from its cache under datasets/<id>/cache, made now if there is none: Laya's
+    (laya_state_ids) or Julia's (julia.state_tokens), cut to the model's window."""
+    from .trainstore import ensure_cache, source_fingerprint, tokenizer_fingerprint
+
+    if kind == "julia":
+        from . import julia
+
+        make, source = julia.state_tokens, source_fingerprint(julia.state_tokens)
+    else:
+        make = laya_state_ids
+        source = source_fingerprint(laya_state_ids, serialize_state)
+    identity = {
+        "kind": f"{kind}-state",
+        "dataset": meta.get("sha256"),
+        "rows_bytes": getattr(rows, "size", None),
+        "tokenizer": tokenizer_fingerprint(Path(model_dir) / "tokenizer"),
+        "source": source,
+    }
+    return ensure_cache(
+        folder, rows, identity, lambda row: make(tok, row["state"]), cap=cfg.get("max_len", 512)
+    )
+
+
+def encode_items(
+    tok, cfg, rows, questions, rng=None, shuffle=False, weights=None, states=None, out=None
+):
+    """Tokenize (row, question) pairs; shuffled choice options keep targets aligned.
+
+    states: the rows' state token ids (encoder_state_cache, by the rows' positions), which
+    replace tokenizing each state again; out: where items go (a trainstore.ItemStore), else a
+    list. Neither changes an item, or the generator's draws."""
     max_len, head_len = cfg.get("max_len", 512), cfg.get("head_max_len", 192)
     internal = {qid: internal_question(q) for qid, q in questions.items()}
-    items, skipped = [], 0
+    items, skipped = ([] if out is None else out), 0
+    if states is not None:
+        from .trainstore import MemoTokens
+
+        prefix_tok = MemoTokens(tok)
     for index, row in enumerate(rows):
+        state_ids = None if states is None else states[index]
         for qid, target in row["targets"].items():
             q, k = internal[qid], len(target)
             order = list(range(k))
             if shuffle and q["t"] == "choice" and rng is not None:
                 rng.shuffle(order)
-            ids, markers = build_sequence(tok, row["state"], q, max_len, head_len, order)
+            if state_ids is None:
+                ids, markers = build_sequence(tok, row["state"], q, max_len, head_len, order)
+            else:
+                ids, markers = sequence_from_state(
+                    prefix_tok, state_ids, q, max_len, head_len, order
+                )
             if len(markers) != k:
                 skipped += 1
                 continue
@@ -519,32 +848,48 @@ def encode_items(tok, cfg, rows, questions, rng=None, shuffle=False, weights=Non
 
 
 def class_weights(rows, questions):
+    """Balanced weights per (question, label), from one pass over the rows."""
+    counts = {qid: {} for qid in questions}
+    for row in rows:
+        for qid, target in row["targets"].items():
+            if qid in counts:
+                label = argmax(target)
+                counts[qid][label] = counts[qid].get(label, 0) + 1
     weights = {}
     for qid in questions:
-        counts = {}
-        for row in rows:
-            if qid in row["targets"]:
-                label = argmax(row["targets"][qid])
-                counts[label] = counts.get(label, 0) + 1
-        total = sum(counts.values())
-        for label, n in counts.items():
-            weights[(qid, label)] = min(5.0, max(0.2, total / (len(counts) * n)))
+        total = sum(counts[qid].values())
+        for label, n in counts[qid].items():
+            weights[(qid, label)] = min(5.0, max(0.2, total / (len(counts[qid]) * n)))
     return weights
+
+
+def item_lengths(items):
+    """len(items[i]["ids"]) by i: an ItemStore knows them without reading its items."""
+    lengths = getattr(items, "lengths", None)
+    return lengths if lengths is not None else [len(it["ids"]) for it in items]
 
 
 def make_batches(items, batch_size, rng, shuffle=True):
     """Length-bucketed batches: sort within large windows, then shuffle the batches."""
-    order = list(range(len(items)))
+    lengths = item_lengths(items)
+    order = array("I" if len(lengths) < 2**32 else "Q", range(len(lengths)))
     if shuffle:
         rng.shuffle(order)
     window = batch_size * 32
     batches = []
     for start in range(0, len(order), window):
-        part = sorted(order[start : start + window], key=lambda i: len(items[i]["ids"]))
+        part = sorted(order[start : start + window], key=lengths.__getitem__)
         batches += [part[j : j + batch_size] for j in range(0, len(part), batch_size)]
     if shuffle:
         rng.shuffle(batches)
     return batches
+
+
+def release(items):
+    """Close an ItemStore (deleting its file); a list needs nothing."""
+    close = getattr(items, "close", None)
+    if close is not None:
+        close()
 
 
 def progress(epoch, done, this_epoch, epochs):
@@ -1065,20 +1410,50 @@ def save_julia_checkpoint(model, base_dir, out_dir, questions, provenance):
     return julia.write_checkpoint(tensors, base_dir, out_dir, questions, provenance, save)
 
 
+def save_mlx_trainable(model, path):
+    """The trainable parameters to disk, written whole then renamed into place: the best
+    epoch's weights wait there instead of being held as a second set of arrays."""
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+
+    path = Path(path)
+    tmp = path.with_name("tmp-" + path.name)
+    mx.save_safetensors(str(tmp), dict(tree_flatten(model.trainable_parameters())))
+    os.replace(tmp, path)
+
+
+def restore_mlx_trainable(model, path):
+    import mlx.core as mx
+    from mlx.utils import tree_unflatten
+
+    model.update(tree_unflatten(list(mx.load(str(path)).items())))
+
+
 def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
     """Train, pick the best epoch, calibrate and save. Returns a training summary.
 
     Kept separate from train() so the model, optimizer state and gradients are released
     when this returns, before the fine-tuned checkpoint is reloaded for evaluation.
     before_model: called once the rows are encoded, before the model loads (the baseline).
+    Rows, state tokens, items and the best weights stay on disk (torch_engine.fit).
     """
+    from .trainstore import Scratch
+
+    with Scratch(workspace / "runs" / check_id(spec["run_id"])) as scratch:
+        return _fit(spec, hp, emit, workspace, before_model, scratch)
+
+
+def _fit(spec, hp, emit, workspace, before_model, scratch):
     import mlx.core as mx
     import mlx.nn as nn
     import mlx.optimizers as optim
-    from mlx.utils import tree_flatten, tree_map, tree_unflatten
+    from mlx.utils import tree_flatten, tree_map
+
+    from .trainstore import longest
 
     run_dir = workspace / "runs" / check_id(spec["run_id"])
-    questions, rows, meta = load_dataset(spec["dataset"], workspace)
+    questions, rows, meta = open_dataset(spec["dataset"], workspace)
+    scratch.keep(rows)
     base_dir = resolve_model_ref(spec["base_model"], workspace)
     kind = encoder_kind(base_dir)
     cfg = encoder_config(base_dir, kind)
@@ -1089,34 +1464,44 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
     rng = random.Random(hp["seed"])
 
     emit("phase", phase="prepare", message="Tokenizing and building the model")
-    train_rows = [r for r in rows if r["split"] == "train"]
-    val_rows = [r for r in rows if r["split"] == "val"]
+    train_rows, val_rows = rows.split("train"), rows.split("val")
     weights = class_weights(train_rows, questions) if hp["class_weighting"] == "balanced" else None
-    val_items, _ = encode(tok, cfg, val_rows, questions)
-    probe, skipped = encode(tok, cfg, train_rows, questions)
+    states = scratch.keep(
+        encoder_state_cache(
+            kind, base_dir, tok, cfg, rows, meta, dataset_dir(spec["dataset"], workspace)
+        )
+    )
+    train_states = states.view(train_rows)
+    val_items, _ = encode(
+        tok, cfg, val_rows, questions, states=states.view(val_rows), out=scratch.items("val")
+    )
+    probe, skipped = encode(
+        tok, cfg, train_rows, questions, states=train_states, out=scratch.items("probe")
+    )
     if not probe:
         raise ValueError("No training decisions fit the model's token budget")
+    train_decisions, longest_tokens = len(probe), longest(probe)
+    release(probe)
     if before_model:
         before_model()
     model, cfg = load_training_model(base_dir, hp)
     trainable = sum(v.size for _, v in tree_flatten(model.trainable_parameters()))
     total = sum(v.size for _, v in tree_flatten(model.parameters()))
-    longest = max(len(it["ids"]) for it in probe)
     checkpoint = hp["grad_checkpoint"] == "on" or (
         hp["grad_checkpoint"] == "auto"
         and hp["method"] != "head"
-        and hp["batch_size"] * longest > 2048
+        and hp["batch_size"] * longest_tokens > 2048
     )
-    per_epoch = math.ceil(len(probe) / hp["batch_size"])
+    per_epoch = math.ceil(train_decisions / hp["batch_size"])
     updates = math.ceil(per_epoch / hp["grad_accum"]) * hp["epochs"]
     emit(
         "info",
         trainable_params=trainable,
         total_params=total,
-        train_decisions=len(probe),
+        train_decisions=train_decisions,
         val_decisions=len(val_items),
         skipped_decisions=skipped,
-        longest_tokens=longest,
+        longest_tokens=longest_tokens,
         gradient_checkpointing=checkpoint,
         updates=updates,
         hyperparameters=hp,
@@ -1169,12 +1554,24 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
     mx.reset_peak_memory()
     loss0, acc0 = val_metrics()
     emit("epoch", epoch=0, val_loss=loss0, val_accuracy=acc0)
-    best = {"loss": loss0, "epoch": 0, "params": dict(tree_flatten(model.trainable_parameters()))}
+    best_path = scratch.path / "best.safetensors"
+    best = {"loss": loss0, "epoch": 0}
+    save_mlx_trainable(model, best_path)
     step, started, seen, stale, history = 0, time.perf_counter(), 0, 0, []
     for epoch in range(1, hp["epochs"] + 1):
         # upstream anneals the exploration noise from 0.4 to 0.1 across epochs
         sigma[0] = 0.4 + (0.1 - 0.4) * ((epoch - 1) / max(1, hp["epochs"] - 1))
-        items, _ = encode(tok, cfg, train_rows, questions, rng, hp["shuffle_options"], weights)
+        items, _ = encode(
+            tok,
+            cfg,
+            train_rows,
+            questions,
+            rng,
+            hp["shuffle_options"],
+            weights,
+            states=train_states,
+            out=scratch.items("epoch"),
+        )
         batches = make_batches(items, hp["batch_size"], rng)
         accum, count, running, done = None, 0, [], 0
         this_epoch = math.ceil(len(batches) / hp["grad_accum"])
@@ -1208,11 +1605,12 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
                     **step_progress(epoch, done, this_epoch, hp["epochs"], elapsed),
                 )
                 accum, count, running = None, 0, []
+        release(items)
         val_loss, val_acc = val_metrics()
         improved = val_loss < best["loss"] - 1e-4
         if improved:
-            params = dict(tree_flatten(model.trainable_parameters()))
-            best, stale = {"loss": val_loss, "epoch": epoch, "params": params}, 0
+            best, stale = {"loss": val_loss, "epoch": epoch}, 0
+            save_mlx_trainable(model, best_path)
         else:
             stale += 1
         history.append({"epoch": epoch, "val_loss": val_loss, "val_accuracy": val_acc})
@@ -1220,7 +1618,7 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         if hp["patience"] and stale >= hp["patience"]:
             emit("log", message=f"Early stop: validation loss has not improved for {stale} epochs")
             break
-    model.update(tree_unflatten(list(best["params"].items())))
+    restore_mlx_trainable(model, best_path)
     emit("log", message=f"Kept epoch {best['epoch']} (validation loss {best['loss']:.4f})")
     seconds = time.perf_counter() - started
 
@@ -1253,7 +1651,7 @@ def fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         "hyperparameters": hp,
         "trainable_params": trainable,
         "total_params": total,
-        "train_decisions": len(probe),
+        "train_decisions": train_decisions,
         "val_decisions": len(val_items),
         "skipped_decisions": skipped,
         "updates": step,
@@ -1412,12 +1810,18 @@ def metrics(records, qdef=None):
 
 
 def evaluate(model_ref, dataset_id, emit, workspace=WORKSPACE, split="test"):
+    """Evaluate a model on a split, reading its rows from disk one at a time."""
+    questions, store, meta = open_dataset(dataset_id, workspace)
+    with store:
+        rows = store.split(split)
+        return _evaluate(model_ref, dataset_id, emit, workspace, split, questions, rows, meta)
+
+
+def _evaluate(model_ref, dataset_id, emit, workspace, split, questions, rows, meta):
     import warnings
 
     from . import runtime
 
-    questions, rows, meta = load_dataset(dataset_id, workspace)
-    rows = [r for r in rows if r["split"] == split]
     if not rows:
         raise ValueError(f"Dataset {dataset_id} has no {split} rows")
     model_dir = resolve_model_ref(model_ref, workspace)
@@ -1488,8 +1892,9 @@ def paired_latency(refs, dataset_id, workspace=WORKSPACE, rows=60):
     """
     from . import runtime
 
-    questions, data, _ = load_dataset(dataset_id, workspace)
-    data = [r for r in data if r["split"] == "test"][:rows]
+    questions, store, _ = open_dataset(dataset_id, workspace)
+    with store:
+        data = store.split("test")[:rows]
     agents = [runtime.load_agent(resolve_model_ref(ref, workspace)) for ref in refs]
     times = [[] for _ in refs]
     for index, row in enumerate(data):

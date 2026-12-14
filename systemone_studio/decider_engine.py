@@ -28,7 +28,6 @@ from .engine import (
     WORKSPACE,
     check_id,
     class_weights,
-    load_dataset,
     lora_variants,
     now,
     resolve_model_ref,
@@ -251,21 +250,40 @@ def trainable_state(model):
 
 
 def torch_fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
-    """Train, keep the best epoch, calibrate, merge and save. Returns the training summary."""
-    import torch
-
-    from .torch_engine import mlx_adamw, peak_memory_gb, reset_peak, schedule_factor
+    """Train, keep the best epoch, calibrate, merge and save. Returns the training summary.
+    Rows, contexts, items and the best adapters stay on disk (torch_engine.fit)."""
+    from .trainstore import Scratch
 
     check_hyperparameters(hp)
     device = runtime.torch_device()
     check_device(hp, device)  # before the baseline, which a run that cannot train never needs
+    with Scratch(workspace / "runs" / check_id(spec["run_id"])) as scratch:
+        return _torch_fit(spec, hp, emit, workspace, before_model, scratch, device)
+
+
+def _torch_fit(spec, hp, emit, workspace, before_model, scratch, device):
+    import torch
+
+    from .engine import dataset_dir, open_dataset, release
+    from .torch_engine import (
+        load_trainable,
+        mlx_adamw,
+        peak_memory_gb,
+        reset_peak,
+        restore_trainable,
+        save_trainable,
+        schedule_factor,
+    )
+    from .trainstore import MemoTokens, longest
+
     decider.portable_kernels(device)
     run_dir = workspace / "runs" / check_id(spec["run_id"])
-    questions, rows, meta = load_dataset(spec["dataset"], workspace)
+    questions, rows, meta = open_dataset(spec["dataset"], workspace)
+    scratch.keep(rows)
     base_dir = resolve_model_ref(spec["base_model"], workspace)
     cfg = decider.config(base_dir)
     tok = decider.Tokens(base_dir)
-    prompter = decider.Prompter(tok, cfg)
+    prompter = decider.Prompter(MemoTokens(tok), cfg)
     random.seed(hp["seed"])
     torch.manual_seed(hp["seed"])
     rng = random.Random(hp["seed"])
@@ -275,16 +293,30 @@ def torch_fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         phase="prepare",
         message=f"Building Decider's prompt rows and the model on {runtime.device_label(device)}",
     )
-    train_rows = [r for r in rows if r["split"] == "train"]
-    val_rows = [r for r in rows if r["split"] == "val"]
+    train_rows, val_rows = rows.split("train"), rows.split("val")
     weights = class_weights(train_rows, questions) if hp["class_weighting"] == "balanced" else None
-    val_items, _ = decider.encode_items(prompter, val_rows, questions, hp=hp)
-    probe, skipped = decider.training_probe(prompter, train_rows, questions, hp)
+    contexts = scratch.keep(
+        decider.context_cache(
+            prompter, base_dir, rows, meta, dataset_dir(spec["dataset"], workspace), hp
+        )
+    )
+    train_contexts = contexts.view(train_rows)
+    val_items, _ = decider.encode_items(
+        prompter,
+        val_rows,
+        questions,
+        hp=hp,
+        contexts=contexts.view(val_rows),
+        out=scratch.items("val"),
+    )
+    probe, skipped = decider.training_probe(
+        prompter, train_rows, questions, hp, contexts=train_contexts, out=scratch.items("probe")
+    )
     if not probe:
         raise ValueError("No training rows could be built in Decider's prompt")
     if before_model:
         before_model()
-    longest = max(len(it["ids"]) for it in probe)
+    longest_tokens = longest(probe)
     kind = getattr(device, "type", "cpu")
     checkpoint = hp["grad_checkpoint"] == "on" or (
         hp["grad_checkpoint"] == "auto" and kind != "cpu"
@@ -295,15 +327,17 @@ def torch_fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
     trainable = sum(p.numel() for _, p in named)
     total = sum(p.numel() for p in model.parameters())
     per_epoch = len(decider.token_batches(probe, hp["batch_size"], hp["batch_tokens"], rng))
+    train_decisions = len(probe)
+    release(probe)
     updates = math.ceil(per_epoch / hp["grad_accum"]) * hp["epochs"]
     emit(
         "info",
         trainable_params=trainable,
         total_params=total,
-        train_decisions=len(probe),
+        train_decisions=train_decisions,
         val_decisions=len(val_items),
         skipped_decisions=skipped,
-        longest_tokens=longest,
+        longest_tokens=longest_tokens,
         gradient_checkpointing=checkpoint,
         updates=updates,
         hyperparameters=hp,
@@ -327,12 +361,22 @@ def torch_fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
     reset_peak(torch, device)
     loss0, acc0, _ = evaluate_rows(model, val_items, label_ids, pad_id, device)
     emit("epoch", epoch=0, val_loss=loss0, val_accuracy=acc0)
-    best = {"loss": loss0, "epoch": 0, "params": trainable_state(model)}
+    best_path = scratch.path / "best.pt"
+    best = {"loss": loss0, "epoch": 0}
+    save_trainable(model, best_path)
     step, started, seen, stale, history = 0, time.perf_counter(), 0, 0, []
     params = [p for _, p in named]
     for epoch in range(1, hp["epochs"] + 1):
         items, _ = decider.encode_items(
-            prompter, train_rows, questions, rng, hp["shuffle_options"], weights, hp
+            prompter,
+            train_rows,
+            questions,
+            rng,
+            hp["shuffle_options"],
+            weights,
+            hp,
+            contexts=train_contexts,
+            out=scratch.items("epoch"),
         )
         batches = decider.token_batches(items, hp["batch_size"], hp["batch_tokens"], rng)
         count, running, done = 0, [], 0
@@ -370,10 +414,12 @@ def torch_fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
                     **step_progress(epoch, done, this_epoch, hp["epochs"], elapsed),
                 )
                 count, running = 0, []
+        release(items)
         val_loss, val_acc, _ = evaluate_rows(model, val_items, label_ids, pad_id, device)
         improved = val_loss < best["loss"] - 1e-4
         if improved:
-            best, stale = {"loss": val_loss, "epoch": epoch, "params": trainable_state(model)}, 0
+            best, stale = {"loss": val_loss, "epoch": epoch}, 0
+            save_trainable(model, best_path)
         else:
             stale += 1
         history.append({"epoch": epoch, "val_loss": val_loss, "val_accuracy": val_acc})
@@ -381,10 +427,7 @@ def torch_fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         if hp["patience"] and stale >= hp["patience"]:
             emit("log", message=f"Early stop: validation loss has not improved for {stale} epochs")
             break
-    with torch.no_grad():
-        current = dict(model.named_parameters())
-        for name, value in best["params"].items():
-            current[name].copy_(value.to(current[name].device))
+    restore_trainable(model, best_path)
     emit("log", message=f"Kept epoch {best['epoch']} (validation loss {best['loss']:.4f})")
     seconds = time.perf_counter() - started
 
@@ -404,7 +447,7 @@ def torch_fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         "hyperparameters": hp,
         "trainable_params": trainable,
         "total_params": total,
-        "train_decisions": len(probe),
+        "train_decisions": train_decisions,
         "val_decisions": len(val_items),
         "skipped_decisions": skipped,
         "updates": step,
@@ -420,7 +463,9 @@ def torch_fit(spec, hp, emit, workspace=WORKSPACE, before_model=None):
         "device": runtime.device_label(device),
         "created": now(),
     }
-    merged = merge(model, base_dir, hp, best["params"], device)
+    adapters = load_trainable(best_path) if hp.get("quantization") == "4bit" else None
+    merged = merge(model, base_dir, hp, adapters, device)
+    del adapters
     save_checkpoint(merged, base_dir, run_dir / "model", cfg, questions, summary)
     write_json(run_dir / "training.json", summary)
     return summary
