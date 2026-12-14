@@ -33,6 +33,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -1304,10 +1305,34 @@ class Handler(BaseHTTPRequestHandler):
     # how long the studio takes to answer: training runs in jobs, and the page polls.
     timeout = 120
     server_version = "SystemOneStudio/1"
+    # A body refused before it was read (too large, no room) is drained for at most this long
+    # after the answer, so closing the socket on unread bytes does not reset the connection and
+    # lose the answer before the client reads it.
+    LINGER_S = 10
+    _linger = False
 
     def log_message(self, fmt, *args):
         if environment.get("VERBOSE"):
             super().log_message(fmt, *args)
+
+    def finish(self):
+        super().finish()
+        if self._linger:
+            self._drain()
+
+    def _drain(self):
+        """Say the answer is whole (FIN), then read and drop what the client still sends,
+        until it stops, goes quiet for a second, or LINGER_S pass."""
+        sock = self.connection
+        try:
+            sock.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + self.LINGER_S
+            while (left := deadline - time.monotonic()) > 0:
+                sock.settimeout(min(1.0, left))
+                if not sock.recv(UPLOAD_CHUNK):
+                    break
+        except OSError:  # timeouts included: the client went quiet or away
+            pass
 
     def _cookie_name(self):
         """Per port: browsers share cookies across ports, and two studios may run at once."""
@@ -1399,6 +1424,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
         length = int(declared)
         if length > MAX_BODY:
+            self._linger = True
             raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Upload is larger than 512 MB")
         try:
             data = self.rfile.read(length)
@@ -1426,7 +1452,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.LENGTH_REQUIRED, "Send the file with a Content-Length")
         if int(declared) == 0:
             raise ApiError(HTTPStatus.BAD_REQUEST, "The file is empty")
-        return self.studio.store_upload(self.rfile, int(declared), query.get("name"))
+        try:
+            return self.studio.store_upload(self.rfile, int(declared), query.get("name"))
+        except ApiError:
+            self._linger = True  # the rest of the file may still be on its way
+            raise
 
     def _dispatch(self, method):
         if not self._allowed():
@@ -1548,8 +1578,6 @@ def stop(*_):
 
 def find_port(preferred, host="127.0.0.1", tries=20):
     """Use the next free port if the preferred one is taken, so a second copy still starts."""
-    import socket
-
     for port in range(preferred, preferred + tries):
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
